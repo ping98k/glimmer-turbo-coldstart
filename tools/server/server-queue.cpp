@@ -293,6 +293,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             return false;
         }
         int64_t now = ggml_time_ms();
+        if (callback_idle_start) {
+            time_last_task = std::max(time_last_task, callback_idle_start());
+        }
         return (now - time_last_task) >= idle_sleep_ms;
     };
 

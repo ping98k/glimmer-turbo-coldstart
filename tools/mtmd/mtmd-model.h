@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <map>
+#include <string>
 #include <vector>
 #include <unordered_set>
 #include <cstdint>
@@ -1287,6 +1289,21 @@ struct mtmd_model {
     ggml_backend_buffer_ptr buf; // the persistent host buffer in vram_swap mode, otherwise the weights buffer
     std::map<ggml_backend_dev_t, size_t> mem_weights;
 
+    // where the data of the weights is in the file
+    struct file_span {
+        ggml_tensor * t;
+        size_t offs;
+    };
+    std::vector<file_span> file_spans;
+    std::string fname;
+    ggml_backend_buffer_type_t buft = nullptr; // of buf
+
+    // allocate buf and read the weights, throws on error or if on_progress returns false
+    // no_alloc only measures memory, but the buffer must still be
+    // allocated: warmup reserves (e.g. mtmd_get_memory_usage) then
+    // see the weight tensors as allocated instead of buffer_id -1
+    void load_data(bool no_alloc, const std::function<bool(float)> & on_progress);
+
     // vram_swap: transient device buffer holding copies of the weights
     ggml_backend_buffer_ptr buf_dev;
     ggml_backend_buffer_type_t buft_dev = nullptr;
@@ -1749,6 +1766,7 @@ struct mtmd_model_params {
     int32_t image_max_tokens = -1;
     bool no_alloc = false; // only create the tensors, do not read their data
     bool vram_swap = false; // load the weights into a host buffer and stage them on the device on demand
+    bool load_async = false; // do not read the weights, the caller uses mtmd_model::load_data()
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
 };

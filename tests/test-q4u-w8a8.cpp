@@ -97,8 +97,11 @@ std::vector<uint8_t> make_q4u_host(const int K, const int N, uint32_t seed) {
     }
     std::vector<uint8_t> q4u((size_t) nu*N*133);
     const int64_t nb = (int64_t) n_groups*nu*16;
-    q4u_from_q4k(q4k.data(), nu, n_groups, (uint32_t *) q4u.data(),
-                 (uint32_t *) (q4u.data() + nb*128), q4u.data() + nb*132);
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const int64_t ib = g*nu*16;
+        q4u_from_q4k(q4k.data() + ib*144, nu, (uint32_t *) (q4u.data() + ib*128),
+                     (uint32_t *) (q4u.data() + nb*128 + ib*4), q4u.data() + nb*132 + ib);
+    }
     return q4u;
 }
 

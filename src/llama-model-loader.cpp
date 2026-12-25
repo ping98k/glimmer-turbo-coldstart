@@ -1,5 +1,6 @@
 #include "llama-model-loader.h"
 
+#include "llama-ext.h"
 #include "llama-q4u.h"
 
 #include "ggml-alloc.h"
@@ -10,10 +11,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <future>
+#include <mutex>
 #include <regex>
 #include <unordered_set>
 
@@ -539,6 +543,71 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
 
 
+// a file with the same size and time of the last change is taken as the same version
+using file_version = std::pair<uintmax_t, std::filesystem::file_time_type>;
+
+static file_version get_file_version(const std::filesystem::path & path) {
+    std::error_code ec;
+    const uintmax_t size = std::filesystem::file_size(path, ec);
+    return { size, std::filesystem::last_write_time(path, ec) };
+}
+
+struct gguf_header {
+    gguf_context_ptr meta;
+    ggml_context_ptr ctx;
+    file_version     version;
+};
+
+static gguf_header read_header(const std::string & fname) {
+    const file_version version = get_file_version(std::filesystem::u8path(fname));
+
+    ggml_context * ctx = nullptr;
+    gguf_init_params params = {
+        /*.no_alloc = */ true,
+        /*.ctx      = */ &ctx,
+    };
+    gguf_header res;
+    res.meta.reset(gguf_init_from_file(fname.c_str(), params));
+    res.ctx.reset(ctx);
+    res.version = version;
+    return res;
+}
+
+static std::mutex headers_mutex;
+
+// never freed, the tasks could not end any more when the static objects of a DLL are destroyed
+static std::map<std::string, std::future<gguf_header>> & headers() {
+    static auto * res = new std::map<std::string, std::future<gguf_header>>();
+    return *res;
+}
+
+void llama_model_prefetch_header(const char * path_model) {
+    std::lock_guard<std::mutex> lock(headers_mutex);
+    if (headers().count(path_model) == 0) {
+        headers()[path_model] = std::async(std::launch::async, read_header, std::string(path_model));
+    }
+}
+
+static gguf_header take_header(const std::string & fname) {
+    std::future<gguf_header> task;
+    {
+        std::lock_guard<std::mutex> lock(headers_mutex);
+        auto it = headers().find(fname);
+        if (it != headers().end()) {
+            task = std::move(it->second);
+            headers().erase(it);
+        }
+    }
+    if (task.valid()) {
+        gguf_header res = task.get();
+        // the file can change after the header was read, e.g. by a download
+        if (res.version == get_file_version(std::filesystem::u8path(fname))) {
+            return res;
+        }
+    }
+    return read_header(fname);
+}
+
 llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
@@ -571,13 +640,10 @@ llama_model_loader::llama_model_loader(
 
     if (!fname.empty()) {
         // Load the main GGUF
-        struct ggml_context * ctx = NULL;
-        struct gguf_init_params params = {
-            /*.no_alloc = */ true,
-            /*.ctx      = */ &ctx,
-        };
+        gguf_header header = take_header(fname);
+        struct ggml_context * ctx = header.ctx.release();
 
-        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
+        metadata_ptr = std::move(header.meta);
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
             throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
@@ -587,6 +653,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        has_fnames = true;
         contexts.emplace_back(ctx);
 
         // Save tensors data offset of the main file.
@@ -1222,6 +1289,53 @@ static bool q4u_enabled() {
     return env == nullptr || atoi(env) != 0;
 }
 
+bool llama_model_loader::is_uniform_q4k(const std::string & name) {
+    if (q4k_uniform.empty()) {
+        // all tensors at once, because this is one small read after the other
+        std::vector<const llama_tensor_weight *> weights;
+        for (const auto & it : weights_map) {
+            if (it.second.tensor->type == GGML_TYPE_Q4_K) {
+                weights.push_back(&it.second);
+            }
+        }
+
+        std::vector<char> is_uniform(weights.size(), 1);
+        std::atomic<size_t> next = 0;
+        const auto read_ends = [&]() {
+            std::map<uint16_t, llama_file> own_files; // a file has one position
+            for (size_t i = next++; i < weights.size(); i = next++) {
+                const auto & w = *weights[i];
+                auto it = own_files.find(w.idx);
+                if (it == own_files.end()) {
+                    it = own_files.emplace(std::piecewise_construct, std::forward_as_tuple(w.idx), std::forward_as_tuple(files[w.idx]->path(), "rb")).first;
+                }
+                const size_t n_blocks = ggml_nelements(w.tensor)/256;
+                const size_t n        = std::min<size_t>(n_blocks, Q4U_GROUP_ROWS);
+                for (const size_t first : { (size_t) 0, n_blocks - n }) {
+                    uint8_t blocks[Q4U_GROUP_ROWS*Q4K_BLOCK_SIZE];
+                    it->second.seek(w.offs + first*Q4K_BLOCK_SIZE, SEEK_SET);
+                    it->second.read_raw(blocks, n*Q4K_BLOCK_SIZE);
+                    for (size_t j = 0; j < n; ++j) {
+                        is_uniform[i] = is_uniform[i] && q4u_is_uniform(blocks + j*Q4K_BLOCK_SIZE);
+                    }
+                }
+            }
+        };
+        std::vector<std::future<void>> tasks;
+        for (int i = 0; i < 8; ++i) {
+            tasks.push_back(std::async(std::launch::async, read_ends));
+        }
+        for (auto & task : tasks) {
+            task.get();
+        }
+
+        for (size_t i = 0; i < weights.size(); ++i) {
+            q4k_uniform[ggml_get_name(weights[i]->tensor)] = is_uniform[i];
+        }
+    }
+    return q4k_uniform.at(name);
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1458,7 +1572,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // buft can have changed above, and the host buffer type also belongs to the GPU
         buft_dev = ggml_backend_buft_get_device(buft);
-        if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && use_mmap && !no_alloc && !files.empty() && !scale_meta &&
+        if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && use_mmap && !no_alloc && has_fnames && use_q4u && !scale_meta &&
                 buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU && buft == ggml_backend_dev_buffer_type(buft_dev) && q4u_enabled()) {
             ggml_tensor t_q4u = *t_meta;
             t_q4u.type  = GGML_TYPE_Q4_U;
@@ -1466,12 +1580,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             t_q4u.nb[1] = ggml_row_size(GGML_TYPE_Q4_U, t_q4u.ne[0]);
             t_q4u.nb[2] = t_q4u.nb[3] = t_q4u.nb[1]*t_q4u.ne[1];
             if (weight_buft_supported(hparams, &t_q4u, nullptr, op, buft, buft_dev)) {
-                const auto & w = require_weight(t_meta->name);
-                auto & mapping = q4u_mappings[w.idx];
-                if (!mapping) {
-                    mapping = std::make_unique<llama_mmap>(files[w.idx].get());
-                }
-                if (q4u_is_uniform((const uint8_t *) mapping->addr() + w.offs, ggml_nelements(t_meta)/256)) {
+                if (is_uniform_q4k(t_meta->name)) {
                     *t_meta = t_q4u;
                 }
             }
@@ -1623,8 +1732,6 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
-    q4u_mappings.clear();
-
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
@@ -1766,6 +1873,53 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+static std::string find_mirror(const std::string & path, const std::string & dir) {
+    std::error_code ec;
+    const std::filesystem::path src = std::filesystem::u8path(path);
+    const std::filesystem::path dst = std::filesystem::u8path(dir)/src.filename();
+    if (!std::filesystem::is_regular_file(dst, ec)) {
+        LLAMA_LOG_WARN("%s: no copy of the model file in '%s'\n", __func__, dir.c_str());
+        return "";
+    }
+    if (get_file_version(src) != get_file_version(dst)) {
+        LLAMA_LOG_WARN("%s: '%s' is not used, its size or the time of its last change differs from the model file\n", __func__, dst.u8string().c_str());
+        return "";
+    }
+    LLAMA_LOG_INFO("%s: the weights are also read from '%s'\n", __func__, dst.u8string().c_str());
+    return dst.u8string();
+}
+
+std::unique_ptr<llama_load_stream> llama_model_loader::make_stream(const std::vector<ggml_tensor *> & tensors, int32_t n_layer, const char * dir_mirror) const {
+    std::vector<llama_load_stream::file> stream_files;
+    for (const auto & file : files) {
+        stream_files.push_back({ file->path(), dir_mirror && dir_mirror[0] ? find_mirror(file->path(), dir_mirror) : "" });
+    }
+
+    std::vector<llama_load_stream::job> jobs;
+    for (ggml_tensor * cur : tensors) {
+        const auto * weight = get_weight(ggml_get_name(cur));
+        if (weight == nullptr) {
+            // this can happen with split experts models
+            continue;
+        }
+
+        const std::string name = ggml_get_name(cur);
+        int32_t group = 0;
+        if (sscanf(name.c_str(), "blk.%d.", &group) == 1) {
+            group = std::min(group, n_layer - 1) + 1;
+        } else if (name.rfind("output", 0) == 0) {
+            group = n_layer + 1;
+        }
+        jobs.push_back({ cur, weight->tensor->type, weight->idx, weight->offs, group });
+    }
+
+    std::sort(jobs.begin(), jobs.end(), [](const auto & a, const auto & b) {
+        return std::tie(a.group, a.file, a.offs) < std::tie(b.group, b.file, b.offs);
+    });
+
+    return std::make_unique<llama_load_stream>(std::move(stream_files), std::move(jobs), n_layer + 2);
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1897,6 +2051,29 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+    // the tensors that are converted are read directly from the files by several threads
+    const auto is_converted = [&](const ggml_tensor * cur) {
+        const auto * weight = get_weight(ggml_get_name(cur));
+        return weight && cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K;
+    };
+    std::vector<ggml_tensor *> converted;
+    size_t size_converted = 0;
+    for (ggml_tensor * cur : tensors) {
+        if (is_converted(cur)) {
+            converted.push_back(cur);
+            size_converted += ggml_nbytes(cur);
+        }
+    }
+    if (!converted.empty()) {
+        const auto stream = make_stream(converted, 0);
+        while (!stream->wait(INT32_MAX, 50)) {
+            if (progress_callback && !progress_callback((size_done + stream->progress()*size_converted) / size_data, progress_callback_user_data)) {
+                return false;
+            }
+        }
+        size_done += size_converted;
+    }
+
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
@@ -1937,22 +2114,7 @@ bool llama_model_loader::load_all_data(
                 }));
             }
 
-            if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
-                const int64_t nu       = cur->ne[0]/256;
-                const int64_t n_groups = cur->ne[1]/16;
-                const int64_t n_slice  = std::clamp<int64_t>(32*1024*1024/(nu*16*133), 1, n_groups);
-                std::vector<uint8_t> tmp(n_slice*nu*16*133);
-                for (int64_t i = 0; i < n_groups; i += n_slice) {
-                    const int64_t n  = std::min(n_slice, n_groups - i);
-                    const size_t  nb = n*nu*16; // blocks
-                    const size_t  ib = i*nu*16;
-                    const size_t  nt = n_groups*nu*16;
-                    q4u_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132);
-                    ggml_backend_tensor_set(cur, tmp.data(),          ib*128,          nb*128);
-                    ggml_backend_tensor_set(cur, tmp.data() + nb*128, nt*128 + ib*4,   nb*4);
-                    ggml_backend_tensor_set(cur, tmp.data() + nb*132, nt*132 + ib,     nb);
-                }
-                size_done += n_size;
+            if (is_converted(cur)) {
                 continue;
             }
 

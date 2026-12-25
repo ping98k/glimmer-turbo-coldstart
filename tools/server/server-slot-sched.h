@@ -124,7 +124,8 @@ struct server_prompt_cache_disk {
     std::vector<common_adapter_lora_info> lora;
 
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
-    bool save(const server_prompt_cache_state & state);
+    // t_used: time of the last use, newer files are not removed
+    bool save(const server_prompt_cache_state & state, std::filesystem::file_time_type t_used = std::filesystem::file_time_type::clock::now());
 
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
@@ -148,8 +149,10 @@ private:
 
     entry_list::iterator remove(entry_list::iterator it);
 
-    // marks the entry as the most recently used one
-    void touch(entry_list::iterator it);
+    // sets the time of the last use
+    void touch(entry_list::iterator it, std::filesystem::file_time_type t_used);
+
+    void sort_entries();
 
     std::filesystem::path dir;
     std::string compat;
@@ -209,7 +212,7 @@ struct server_prompt_cache {
     void flush_to_disk();
 
 private:
-    void save_to_disk(const server_prompt_cache_state & state);
+    void save_to_disk(const server_prompt_cache_state & state, std::filesystem::file_time_type t_used);
 
     void pop_oldest();
 };

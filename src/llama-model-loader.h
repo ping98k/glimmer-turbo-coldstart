@@ -5,6 +5,7 @@
 #include "llama-impl.h"
 #include "llama-arch.h"
 #include "llama-hparams.h"
+#include "llama-load-stream.h"
 #include "llama-mmap.h"
 
 #include "ggml-cpp.h"
@@ -82,6 +83,8 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
+    bool has_fnames = false; // the files can be opened again by name
+    bool use_q4u    = true;  // convert uniform Q4_K tensors to Q4_U
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
@@ -132,9 +135,8 @@ struct llama_model_loader {
 
     llama_mmaps mappings;
 
-    std::map<uint32_t, std::unique_ptr<llama_mmap>> q4u_mappings; // for the block checks before init_mappings()
-
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+    std::unordered_map<std::string, bool> q4k_uniform; // filled by is_uniform_q4k()
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -248,6 +250,9 @@ struct llama_model_loader {
             bool required,
             bool allow_reshape) const;
 
+    // looks at the ends of the tensor only, all blocks are checked when they are converted
+    bool is_uniform_q4k(const std::string & name);
+
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
@@ -255,6 +260,9 @@ struct llama_model_loader {
     void done_getting_tensors(bool partial = false) const;
 
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+
+    // loads these tensors without mappings, in the order of the layers: group 0 is the input, group 1 + il a layer, the last one the output
+    std::unique_ptr<llama_load_stream> make_stream(const std::vector<ggml_tensor *> & tensors, int32_t n_layer, const char * dir_mirror = nullptr) const;
 
     // byte range within a mapped file
     struct mapping_range {

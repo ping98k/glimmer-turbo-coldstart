@@ -396,7 +396,8 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->pos && pos) {
+    // the positions may not be allocated if no layer of the graph uses them
+    if (ubatch->pos && pos && pos->buffer) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
@@ -1967,6 +1968,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     hidraft_kv       (params.hidraft_kv),
     hidraft_mask     (params.hidraft_mask),
     w_scales         (params.w_scales),
+    part             (params.part),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -4964,6 +4966,11 @@ void llm_graph_context::build_logits() const {
 
 void llm_graph_context::build_layer_inp_dev() const {
     if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
+        return;
+    }
+
+    // the model copies the layer inputs of a part
+    if (part) {
         return;
     }
 

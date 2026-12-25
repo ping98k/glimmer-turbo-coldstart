@@ -21,8 +21,10 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +32,7 @@
 #include <climits>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -607,6 +610,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
         /* vram_swap */ false,
+        /* load_async */ false,
     };
     return params;
 }
@@ -833,6 +837,15 @@ struct mtmd_context {
     // vram_swap: the device whose text model weights lend their memory to
     // the encode, nullptr if the encode must use free memory
     ggml_backend_dev_t lend_dev = nullptr;
+
+    // load_async: the thread reads the weights, finish_load() does the rest
+    std::thread          load_thread;
+    std::atomic<bool>    load_stop{false};
+    std::atomic<int32_t> load_state{1}; // see mtmd_load_state()
+    bool                 load_pending = false;
+    std::string          load_error;
+    ggml_backend_dev_t   load_dev = nullptr;
+
     mtmd_subctx_params subctx_params { MTMD_FLASH_ATTN_TYPE_AUTO, true };
     ggml_backend_sched_eval_callback cb_eval = nullptr;
     void * cb_eval_user_data = nullptr;
@@ -955,6 +968,7 @@ struct mtmd_context {
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
         model_params.vram_swap                   = ctx_params.vram_swap && !no_alloc && device != nullptr;
+        model_params.load_async                  = ctx_params.load_async && model_params.vram_swap;
 
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
@@ -966,17 +980,22 @@ struct mtmd_context {
             throw std::runtime_error(mtmd_format("Failed to load mmproj model from %s\n", mmproj_fname));
         }
 
-        int max_nodes = 0;
-        for (const auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
-            if (m) {
-                max_nodes = std::max(max_nodes, m->max_nodes);
+        // the setup of the audio models reads their weights
+        const bool load_async = model_params.load_async && !models.a && !models.gen_a;
+        if (model_params.load_async && !load_async) {
+            for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+                if (m) {
+                    m->load_data(/* no_alloc */ false, [&](float progress) {
+                        return !ctx_params.progress_callback || ctx_params.progress_callback(progress, ctx_params.progress_callback_user_data);
+                    });
+                }
             }
         }
 
         // no_alloc only measures memory, nothing is computed
         cb_eval = ctx_params.cb_eval;
         cb_eval_user_data = ctx_params.cb_eval_user_data;
-        backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
+        backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes(),
                                                    cb_eval, cb_eval_user_data);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
@@ -984,61 +1003,17 @@ struct mtmd_context {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
             /* warmup            */ ctx_params.warmup,
         };
-        if (model_params.vram_swap) {
-            const char * env_borrow = std::getenv("MTMD_SWAP_BORROW");
-            const bool   try_borrow = env_borrow == nullptr || std::string(env_borrow) != "0";
-            if (try_borrow && text_model && llama_model_lend_begin(text_model, device)) {
-                lend_dev = device;
-                LOG_INF("%s: vram-swap borrows the memory of the text model weights\n", __func__);
-            }
-            try {
-                bool gpu_ok = true;
-                for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
-                    if (m && !m->weights_to_device()) {
-                        gpu_ok = false;
-                    }
-                }
-                if (!gpu_ok) {
-                    throw std::runtime_error("failed to allocate mmproj weights on the device in vram-swap mode");
-                }
-                build_subcontexts();
-                // warmup validation done: drop all idle GPU memory
-                ggml_backend_sched_synchronize(backends->sched.get());
-                backends->release_compute();
-                for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
-                    if (m) {
-                        m->weights_to_host();
-                    }
-                }
-                if (lend_dev) {
-                    llama_model_lend_end(text_model, lend_dev);
-                }
-                vram_swap = true;
-                vram_swap_active = true;
-            } catch (const std::exception & e) {
-                // GPU weight allocation or compute reserve failed: restore the
-                // host pointers and rebuild CPU-only backends, without
-                // reloading the GGUF
-                for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
-                    if (m) {
-                        m->weights_to_host();
-                    }
-                }
-                LOG_WRN("%s: vram-swap GPU setup failed (%s), falling back to CPU-only backends\n", __func__, e.what());
+        if (load_async) {
+            // only the tensor shapes are needed until the first encode
+            const bool warmup = subctx_params.warmup;
+            subctx_params.warmup = false;
+            build_subcontexts();
+            subctx_params.warmup = warmup;
+            load_dev     = device;
+            load_pending = true;
+        } else if (model_params.vram_swap) {
+            if (!init_vram_swap(device)) {
                 device = nullptr; // the gen llama models below load on CPU too
-                cpu_fallback = true;
-                vram_swap_active = false;
-                ctx_v.reset();
-                ctx_a.reset();
-                ctx_gen_a.reset();
-                backends.reset();
-                if (lend_dev) {
-                    llama_model_lend_end(text_model, lend_dev);
-                    lend_dev = nullptr;
-                }
-                backends = std::make_unique<mtmd_backends>(nullptr, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                           cb_eval, cb_eval_user_data);
-                build_subcontexts();
             }
         } else {
             build_subcontexts();
@@ -1108,8 +1083,130 @@ struct mtmd_context {
         if (ctx_a) {
             init_audio(ctx_params.warmup);
         }
+
+        // last, a throw above does not run the destructor that joins the thread
+        if (load_async) {
+            load_state  = 0;
+            load_thread = std::thread([this] { load_weights(); });
+        }
     }
 
+    ~mtmd_context() {
+        load_stop = true;
+        if (load_thread.joinable()) {
+            load_thread.join();
+        }
+    }
+
+    void load_weights() {
+        try {
+            // the first prompt needs the text model, so its weights are read first
+            while (text_model && llama_model_n_layer_loaded(text_model) != INT32_MAX) {
+                if (llama_model_n_layer_loaded(text_model) < 0) {
+                    throw std::runtime_error("the text model is not loaded");
+                }
+                if (load_stop) {
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            const int64_t t_start_us = ggml_time_us();
+            models.v->load_data(/* no_alloc */ false, [this](float) { return !load_stop; });
+            LOG_INF("%s: loaded the mmproj weights in %.2f s\n", __func__, (ggml_time_us() - t_start_us)/1e6);
+            load_state = 1;
+        } catch (const std::exception & e) {
+            if (load_stop) {
+                return;
+            }
+            load_error = e.what();
+            LOG_ERR("%s: failed to load the mmproj weights: %s\n", __func__, e.what());
+            load_state = -1;
+        }
+    }
+
+    // load_async: wait for the weights, then do the part of the setup that needs them
+    void finish_load() {
+        if (!load_pending) {
+            return;
+        }
+        if (load_thread.joinable()) {
+            load_thread.join();
+        }
+        if (!load_error.empty()) {
+            throw std::runtime_error(load_error);
+        }
+        init_vram_swap(load_dev);
+        load_pending = false;
+    }
+
+    // vram_swap: check that an encode fits on the device, returns false if the context uses the CPU instead
+    bool init_vram_swap(ggml_backend_dev_t device) {
+        const char * env_borrow = std::getenv("MTMD_SWAP_BORROW");
+        const bool   try_borrow = env_borrow == nullptr || std::string(env_borrow) != "0";
+        if (try_borrow && text_model && llama_model_lend_begin(text_model, device)) {
+            lend_dev = device;
+            LOG_INF("%s: vram-swap borrows the memory of the text model weights\n", __func__);
+        }
+        try {
+            bool gpu_ok = true;
+            for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+                if (m && !m->weights_to_device()) {
+                    gpu_ok = false;
+                }
+            }
+            if (!gpu_ok) {
+                throw std::runtime_error("failed to allocate mmproj weights on the device in vram-swap mode");
+            }
+            build_subcontexts();
+            // warmup validation done: drop all idle GPU memory
+            ggml_backend_sched_synchronize(backends->sched.get());
+            backends->release_compute();
+            for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+                if (m) {
+                    m->weights_to_host();
+                }
+            }
+            if (lend_dev) {
+                llama_model_lend_end(text_model, lend_dev);
+            }
+            vram_swap = true;
+            vram_swap_active = true;
+            return true;
+        } catch (const std::exception & e) {
+            // GPU weight allocation or compute reserve failed: restore the
+            // host pointers and rebuild CPU-only backends, without
+            // reloading the GGUF
+            for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+                if (m) {
+                    m->weights_to_host();
+                }
+            }
+            LOG_WRN("%s: vram-swap GPU setup failed (%s), falling back to CPU-only backends\n", __func__, e.what());
+            cpu_fallback = true;
+            vram_swap_active = false;
+            ctx_v.reset();
+            ctx_a.reset();
+            ctx_gen_a.reset();
+            backends.reset();
+            if (lend_dev) {
+                llama_model_lend_end(text_model, lend_dev);
+                lend_dev = nullptr;
+            }
+            backends = std::make_unique<mtmd_backends>(nullptr, n_threads, max_nodes(), cb_eval, cb_eval_user_data);
+            build_subcontexts();
+            return false;
+        }
+    }
+
+    int max_nodes() const {
+        int res = 0;
+        for (const auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+            if (m) {
+                res = std::max(res, m->max_nodes);
+            }
+        }
+        return res;
+    }
 
     void build_subcontexts() {
         ctx_v.reset();
@@ -1141,13 +1238,7 @@ struct mtmd_context {
         ctx_a.reset();
         ctx_gen_a.reset();
         backends.reset();
-        int max_nodes = 0;
-        for (const auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
-            if (m) {
-                max_nodes = std::max(max_nodes, m->max_nodes);
-            }
-        }
-        backends = std::make_unique<mtmd_backends>(nullptr, n_threads, max_nodes, cb_eval, cb_eval_user_data);
+        backends = std::make_unique<mtmd_backends>(nullptr, n_threads, max_nodes(), cb_eval, cb_eval_user_data);
         subctx_params = cpu_params;
         build_subcontexts();
     }
@@ -1725,12 +1816,13 @@ struct mtmd_context {
         GGML_ABORT("unknown chunk type");
     }
 
+    // these read the models: the sub-contexts are made again by finish_load() and enable_cpu_fallback(), while other threads tokenize
     projector_type proj_type_v() const {
-        return ctx_v ? ctx_v->model.proj_type : PROJECTOR_TYPE_UNKNOWN;
+        return models.v ? models.v->proj_type : PROJECTOR_TYPE_UNKNOWN;
     }
 
     projector_type proj_type_a() const {
-        return ctx_a ? ctx_a->model.proj_type : PROJECTOR_TYPE_UNKNOWN;
+        return models.a ? models.a->proj_type : PROJECTOR_TYPE_UNKNOWN;
     }
 
     // [LFM3_OMNI] the audio of a video is its soundtrack, see MTMD_VIDEO_TEMPLATE_LFM3_OMNI
@@ -1739,10 +1831,10 @@ struct mtmd_context {
     }
 
     int64_t n_embd_out() const {
-        if (ctx_v) {
-            return ctx_v->model.n_mmproj_embd();
-        } else if (ctx_a) {
-            return ctx_a->model.n_mmproj_embd();
+        if (models.v) {
+            return models.v->n_mmproj_embd();
+        } else if (models.a) {
+            return models.a->n_mmproj_embd();
         } else {
             throw std::runtime_error("no mmproj model loaded");
         }
@@ -1793,7 +1885,11 @@ class mtmd_gpu_swap_guard {
 
 public:
     explicit mtmd_gpu_swap_guard(mtmd_context * ctx_) : ctx(ctx_) {
-        if (ctx == nullptr || !ctx->vram_swap_active) {
+        if (ctx == nullptr) {
+            return;
+        }
+        ctx->finish_load();
+        if (!ctx->vram_swap_active) {
             return;
         }
         if (ctx->lend_dev && !llama_model_lend_begin(ctx->text_model, ctx->lend_dev)) {
@@ -1851,7 +1947,18 @@ public:
     mtmd_gpu_swap_guard & operator=(const mtmd_gpu_swap_guard &) = delete;
 };
 
-bool mtmd_borrows_model_memory(const mtmd_context * ctx) {
+int32_t mtmd_load_state(const mtmd_context * ctx) {
+    return ctx->load_state;
+}
+
+bool mtmd_borrows_model_memory(mtmd_context * ctx) {
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    try {
+        ctx->finish_load();
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return false;
+    }
     return ctx->vram_swap_active && ctx->lend_dev != nullptr;
 }
 
@@ -2085,8 +2192,8 @@ struct mtmd_tokenizer {
 
         // [QWEN_VIDEO] handle frame merging for models that support it (i.e. qwen-vl)
         int n_merge_frames = 1;
-        if (ctx->ctx_v) {
-            n_merge_frames = ctx->ctx_v->model.n_temporal_merge();
+        if (ctx->models.v) {
+            n_merge_frames = ctx->models.v->n_temporal_merge();
             GGML_ASSERT(n_merge_frames <= 2 && "we only support merging maximum 2 images for now; open an issue if this model supports merging more");
         }
 
@@ -2203,7 +2310,7 @@ struct mtmd_tokenizer {
         if (is_vision) {
             // handle image
 
-            if (!ctx->ctx_v) {
+            if (!ctx->models.v) {
                 LOG_ERR("%s: error: model does not support vision input\n", __func__);
                 return 2;
             }
@@ -2373,8 +2480,8 @@ struct mtmd_tokenizer {
 
                 size_t n_tokens = 0;
                 for (auto & e : preproc_out.entries) {
-                    n_tokens += ctx->ctx_v->model.n_output_tokens(&e, is_video);
-                    if (ctx->ctx_v->model.n_temporal_merge() == 2) {
+                    n_tokens += ctx->models.v->n_output_tokens(&e, is_video);
+                    if (ctx->models.v->n_temporal_merge() == 2) {
                         // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
                         break;
                     }
@@ -2383,12 +2490,12 @@ struct mtmd_tokenizer {
                 mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
 
                 // [QWEN_VIDEO] improve this in the future
-                image_tokens->n_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
+                image_tokens->n_temporal_merge = ctx->models.v->n_temporal_merge();
 
                 if (mtmd_decode_use_mrope(ctx)) {
                     // for Qwen2VL, we need this information for M-RoPE decoding positions
-                    image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
-                    image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
+                    image_tokens->nx = ctx->models.v->n_output_tokens_x(&preproc_out.entries[0], is_video);
+                    image_tokens->ny = ctx->models.v->n_output_tokens_y(&preproc_out.entries[0], is_video);
                 } else {
                     // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
@@ -2444,7 +2551,7 @@ struct mtmd_tokenizer {
             GGML_ASSERT(bitmaps.size() == 1); // no batching support for now
             auto & bitmap = bitmaps[0];
 
-            if (!ctx->ctx_a) {
+            if (!ctx->models.a) {
                 LOG_ERR("%s: error: model does not support audio input\n", __func__);
                 return 2;
             }
@@ -2685,8 +2792,8 @@ struct mtmd_tokenizer {
         GGML_ASSERT((int) preproc_out.entries.size() == preproc_out.grid_x * preproc_out.grid_y);
         // token grid of the last entry, the grids of the other entries are scaled from it
         const mtmd_image_f32 * ref = preproc_out.entries.empty() ? &preproc_out.overview : &preproc_out.entries.back();
-        const uint32_t nx = ctx->ctx_v->model.n_output_tokens_x(ref);
-        const uint32_t ny = ctx->ctx_v->model.n_output_tokens_y(ref);
+        const uint32_t nx = ctx->models.v->n_output_tokens_x(ref);
+        const uint32_t ny = ctx->models.v->n_output_tokens_y(ref);
 
         mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
         image_tokens->id = id;
@@ -2694,7 +2801,7 @@ struct mtmd_tokenizer {
 
         size_t n_tokens = 0;
         for (const auto & entry : image_tokens->batch_f32.entries) {
-            n_tokens += ctx->ctx_v->model.n_output_tokens(&entry);
+            n_tokens += ctx->models.v->n_output_tokens(&entry);
         }
         GGML_ASSERT(n_tokens == image_tokens->n_tokens());
 
@@ -2712,7 +2819,7 @@ struct mtmd_tokenizer {
 
         auto process_chunk = [&](mtmd_image_f32 && img) {
             mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
-            image_tokens->nx = ctx->ctx_v->model.n_output_tokens(&img);
+            image_tokens->nx = ctx->models.v->n_output_tokens(&img);
             image_tokens->ny = 1;
             image_tokens->batch_f32.entries.push_back(std::move(img));
             image_tokens->id = id;
@@ -3105,6 +3212,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
+        ctx->finish_load();
         return mtmd_encode_impl(ctx, image_tokens, ctx->out_embd);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
@@ -5155,7 +5263,7 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
             {
                 // E2B (n_embd = 1536) and E4B (n_embd = 2560) always use causal
                 // note: use mmproj n_embd, because text model may not be provided (e.g. mtmd_get_memory_usage)
-                const int n_embd = ctx->ctx_v->model.n_mmproj_embd();
+                const int n_embd = ctx->models.v->n_mmproj_embd();
                 return n_embd != 1536 && n_embd != 2560;
             }
         case PROJECTOR_TYPE_GEMMA4UV:
@@ -5173,18 +5281,18 @@ bool mtmd_decode_use_mrope(const mtmd_context * ctx) {
 }
 
 bool mtmd_support_vision(const mtmd_context * ctx) {
-    return ctx->ctx_v != nullptr;
+    return ctx->models.v != nullptr;
 }
 
 bool mtmd_support_audio(const mtmd_context * ctx) {
-    return ctx->ctx_a != nullptr;
+    return ctx->models.a != nullptr;
 }
 
 int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
-    if (!ctx->ctx_a) {
+    if (!ctx->models.a) {
         return -1;
     }
-    return ctx->ctx_a->model.hparams.audio_sample_rate;
+    return ctx->models.a->hparams.audio_sample_rate;
 }
 
 mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_image_preprocessor * preproc,
@@ -5230,7 +5338,7 @@ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
                                         int32_t src_width, int32_t src_height,
                                         int32_t src_n_frames, float src_fps) {
     mtmd_video_template tmpl = MTMD_VIDEO_TEMPLATE_DEFAULT;
-    switch (ctx->ctx_v ? ctx->ctx_v->model.proj_type : PROJECTOR_TYPE_UNKNOWN) {
+    switch (ctx->proj_type_v()) {
         case PROJECTOR_TYPE_LFM3VL:
             tmpl = ctx->video_has_soundtrack() ? MTMD_VIDEO_TEMPLATE_LFM3_OMNI : MTMD_VIDEO_TEMPLATE_LFM3;
             break;

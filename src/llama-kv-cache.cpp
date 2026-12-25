@@ -1400,6 +1400,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -3702,6 +3708,10 @@ bool llama_kv_cache_context::use_tree_mask(const llama_ubatch & ubatch) const {
 
 bool llama_kv_cache_context::can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const {
     return kv->can_use_compact_mask(ubatch, flash_attn, causal_attn);
+}
+
+const llama_kv_cache::slot_info & llama_kv_cache_context::get_slot_info() const {
+    return sinfos[i_cur];
 }
 
 bool llama_kv_cache_context::use_cascade_mask(const llama_ubatch & ubatch) const {

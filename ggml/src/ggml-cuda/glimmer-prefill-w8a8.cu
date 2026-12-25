@@ -1568,19 +1568,36 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
     CUBLAS_CHECK(cublasSetStream(handle, stream));
     CUBLAS_CHECK(cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST));
 
-    auto run_gemm_custom = [&](const int N_cur, const int tl, const int K_cur, const int8_t * X_mat) {
-        if (!glimmer_lt_gemm_i8(ctx, N_cur, tl, K_cur, W_i8, X_mat, C_i32, lt_ws, lt_ws_bytes, stream)) {
+    // unpacked weights: in the weight cache if it has room, else in the scratch
+    struct unpacked_mat {
+        int8_t * w;
+        float  * scale;
+        bool     ready; // filled by a node before
+    };
+    auto get_unpacked = [&](const char * weights, const int part, const int n_rows, const int n_cols) {
+        unpacked_mat res = { W_i8, w_row_scale, false };
+        const size_t size = glimmer_align256((size_t) n_rows * n_cols);
+        char * data = (char *) ctx.weight_cache.get(weights, part, size + n_rows * sizeof(float), res.ready);
+        if (data != nullptr) {
+            res.w     = (int8_t *) data;
+            res.scale = (float *) (data + size);
+        }
+        return res;
+    };
+
+    auto run_gemm_custom = [&](const int N_cur, const int tl, const int K_cur, const int8_t * W_mat, const int8_t * X_mat) {
+        if (!glimmer_lt_gemm_i8(ctx, N_cur, tl, K_cur, W_mat, X_mat, C_i32, lt_ws, lt_ws_bytes, stream)) {
             const int32_t alpha = 1;
             const int32_t beta = 0;
             CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N_cur, tl, K_cur,
-                                      &alpha, (const void *) W_i8, CUDA_R_8I, K_cur,
+                                      &alpha, (const void *) W_mat, CUDA_R_8I, K_cur,
                                       (const void *) X_mat, CUDA_R_8I, K_cur,
                                       &beta, (void *) C_i32, CUDA_R_32I, N_cur,
                                       CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
         }
     };
-    auto run_gemm = [&](const int N_cur, const int tl, const int t0) {
-        run_gemm_custom(N_cur, tl, K, X_i8 + (int64_t) t0 * K);
+    auto run_gemm = [&](const int N_cur, const int tl, const int t0, const int8_t * W_mat) {
+        run_gemm_custom(N_cur, tl, K, W_mat, X_i8 + (int64_t) t0 * K);
     };
 
     if (plan.swiglu) {
@@ -1594,28 +1611,34 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
         for (int sp = 0; sp < swiglu_n_splits; ++sp) {
             const int tile_off = sp * tiles_part;
             const int dst_n_off = sp * N_part;
-            glimmer_launch_dequant(plan.mats.w[0], tiles_full, nu, K, W_i8, w_row_scale, 0, N_part, stream, tile_off);
-            glimmer_launch_dequant(plan.mats.w[1], tiles_full, nu, K, W_i8, w_row_scale, N_part, N_part, stream, tile_off);
+            const unpacked_mat gate_up = get_unpacked(plan.mats.w[0], sp, Ntot_part, K);
+            if (!gate_up.ready) {
+                glimmer_launch_dequant(plan.mats.w[0], tiles_full, nu, K, gate_up.w, gate_up.scale, 0, N_part, stream, tile_off);
+                glimmer_launch_dequant(plan.mats.w[1], tiles_full, nu, K, gate_up.w, gate_up.scale, N_part, N_part, stream, tile_off);
+            }
 
             if (fuse_down) {
-                run_gemm(Ntot_part, M, 0);
-                glimmer_launch_swiglu_i8(C_i32, w_row_scale, w_row_scale + N_part, x_tok_scale,
+                run_gemm(Ntot_part, M, 0, gate_up.w);
+                glimmer_launch_swiglu_i8(C_i32, gate_up.scale, gate_up.scale + N_part, x_tok_scale,
                                          X_down_i8, x_down_scale, N_part, Ntot_part, swiglu_nu_part, M, 0, stream);
-                glimmer_launch_dequant(plan.down_w, plan.down_tiles, nu_down_total, N_part,
-                                       W_i8, w_row_scale, 0, down_N, stream, 0,
-                                       sp * swiglu_nu_part, swiglu_nu_part);
-                run_gemm_custom(down_N, M, N_part, X_down_i8);
+                const unpacked_mat down = get_unpacked(plan.down_w, sp, down_N, N_part);
+                if (!down.ready) {
+                    glimmer_launch_dequant(plan.down_w, plan.down_tiles, nu_down_total, N_part,
+                                           down.w, down.scale, 0, down_N, stream, 0,
+                                           sp * swiglu_nu_part, swiglu_nu_part);
+                }
+                run_gemm_custom(down_N, M, N_part, down.w, X_down_i8);
                 const dim3 egrid((unsigned) ((down_N / 4 + 255) / 256), (unsigned) M);
                 epilogue_i32_to_f32_scaled_kernel<<<egrid, 256, 0, stream>>>(
-                    C_i32, w_row_scale, x_down_scale, plan.down_dst, down_N, 0, sp > 0);
+                    C_i32, down.scale, x_down_scale, plan.down_dst, down_N, 0, sp > 0);
                 CUDA_CHECK(cudaGetLastError());
             } else {
                 for (int t0 = 0; t0 < M; t0 += tile_M) {
                     const int tl = std::min(tile_M, M - t0);
-                    run_gemm(Ntot_part, tl, t0);
+                    run_gemm(Ntot_part, tl, t0, gate_up.w);
                     const dim3 egrid((unsigned) ((N_part / 4 + 255) / 256), (unsigned) tl);
                     swiglu_i32_to_dst_kernel<<<egrid, 256, 0, stream>>>(
-                        C_i32, w_row_scale, w_row_scale + N_part, x_tok_scale,
+                        C_i32, gate_up.scale, gate_up.scale + N_part, x_tok_scale,
                         plan.mats.dst[0], N_part, Ntot_part, t0, N_full, dst_n_off);
                     CUDA_CHECK(cudaGetLastError());
                 }
@@ -1641,7 +1664,7 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
         md.off[plan.mats.n] = cur_off;
         for (int t0 = 0; t0 < M; t0 += tile_M) {
             const int tl = std::min(tile_M, M - t0);
-            run_gemm(cur_off, tl, t0);
+            run_gemm(cur_off, tl, t0, W_i8);
             const dim3 egrid((unsigned) ((cur_off / 4 + 255) / 256), (unsigned) tl);
             epilogue_i32_to_f32_multi_kernel<<<egrid, 256, 0, stream>>>(
                 C_i32, w_row_scale, x_tok_scale, md, cur_off, t0);
@@ -1652,14 +1675,17 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
 
     for (int i = 0; i < plan.mats.n; ++i) {
         const int N = plan.mats.tiles[i] * 16;
-        glimmer_launch_dequant(plan.mats.w[i], plan.mats.tiles[i], nu, K, W_i8, w_row_scale, 0, N, stream);
+        const unpacked_mat mat = get_unpacked(plan.mats.w[i], -1, N, K); // -1: the whole matrix
+        if (!mat.ready) {
+            glimmer_launch_dequant(plan.mats.w[i], plan.mats.tiles[i], nu, K, mat.w, mat.scale, 0, N, stream);
+        }
 
         for (int t0 = 0; t0 < M; t0 += tile_M) {
             const int tl = std::min(tile_M, M - t0);
-            run_gemm(N, tl, t0);
+            run_gemm(N, tl, t0, mat.w);
             const dim3 egrid((unsigned) ((N / 4 + 255) / 256), (unsigned) tl);
             epilogue_i32_to_f32_scaled_kernel<<<egrid, 256, 0, stream>>>(
-                C_i32, w_row_scale, x_tok_scale, plan.mats.dst[i], N, t0);
+                C_i32, mat.scale, x_tok_scale, plan.mats.dst[i], N, t0);
             CUDA_CHECK(cudaGetLastError());
         }
     }

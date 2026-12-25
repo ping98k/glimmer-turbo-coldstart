@@ -1584,7 +1584,7 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool vram_swap = false) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool vram_swap = false, bool load_async = false) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -4737,79 +4737,21 @@ struct mtmd_model_loader {
         }
 
         // load data
-        {
-            std::vector<uint8_t> read_buf;
-
-            // start loading event
-            if (progress_callback){
-                progress_callback(0.0, progress_callback_user_data);
-            }
-
-            // compute total tensor data size for progress reporting
-            size_t total_data_size = 0;
-            for (auto & t : tensors_to_load) {
-                total_data_size += ggml_nbytes(t);
-            }
-
-            // alloc memory and offload data
-            // no_alloc only measures memory, but the buffer must still be
-            // allocated: warmup reserves (e.g. mtmd_get_memory_usage) then
-            // see the weight tensors as allocated instead of buffer_id -1
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft_host));
-            if (!model.buf.get()) {
-                throw std::runtime_error(mtmd_format("%s: failed to allocate weights buffer (%s)\n", __func__, ggml_backend_buft_name(buft_host)));
-            }
-            ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            if (vram_swap && buft_dev != nullptr) {
-                model.buft_dev = buft_dev;
-            }
-            // read the weight from file, unless no_alloc only measures memory
-            if (!no_alloc) {
-                size_t data_loaded = 0;
-                for (auto & t : tensors_to_load) {
-                    ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-                    GGML_ASSERT(cur && "tensor not found in ctx_data");
-                    auto it_off = tensor_offset.find(t->name);
-                    GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
-                    const size_t offset = it_off->second;
-                    fin.seekg(offset, std::ios::beg);
-                    if (!fin) {
-                        throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
-                    }
-                    size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft_host)) {
-                        // for the CPU and Metal backend, we can read directly into the tensor
-                        fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
-                    } else {
-                        // read into a temporary buffer first, then copy to device memory
-                        read_buf.resize(num_bytes);
-                        fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
-                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
-                    }
-                    data_loaded += num_bytes;
-                    if (progress_callback && total_data_size > 0) {
-                        const float progress = (float)data_loaded / (float)total_data_size;
-                        if (!progress_callback(progress, progress_callback_user_data)) {
-                            throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
-                        }
-                    }
-                }
-                LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
-                if (vram_swap && buft_dev != nullptr) {
-                    model.weight_spans.clear();
-                    for (auto & t : tensors_to_load) {
-                        ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-                        GGML_ASSERT(cur && "tensor not found in ctx_data");
-                        GGML_ASSERT(cur->data != nullptr && "vram_swap weight tensor has no data");
-                        model.weight_spans.push_back({cur, cur->data, ggml_nbytes(cur)});
-                    }
-                }
-            } else {
-                LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
-            }
-            fin.close();
+        model.fname    = fname;
+        model.buft     = buft_host;
+        model.buft_dev = buft_dev;
+        for (auto & t : tensors_to_load) {
+            ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
+            GGML_ASSERT(cur && "tensor not found in ctx_data");
+            auto it_off = tensor_offset.find(t->name);
+            GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
+            model.file_spans.push_back({cur, it_off->second});
         }
-
+        if (!load_async) {
+            model.load_data(no_alloc, [this](float progress) {
+                return !progress_callback || progress_callback(progress, progress_callback_user_data);
+            });
+        }
     }
 
     void get_bool(const std::string & key, bool & output, bool required = true) const {
@@ -4977,7 +4919,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc, params.vram_swap);
+        loader.load_tensors(*model, buft, params.no_alloc, params.vram_swap, params.load_async);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
@@ -5016,6 +4958,71 @@ mtmd_model_caps mtmd_model_get_caps(const char * fname) {
 //
 // mtmd_model
 //
+
+void mtmd_model::load_data(bool no_alloc, const std::function<bool(float)> & on_progress) {
+    auto fin = open_ifstream_binary(fname);
+    if (!fin) {
+        throw std::runtime_error(mtmd_format("%s: failed to open %s\n", __func__, fname.c_str()));
+    }
+
+    // start loading event
+    on_progress(0.0f);
+
+    // compute total tensor data size for progress reporting
+    size_t total_data_size = 0;
+    for (const auto & span : file_spans) {
+        total_data_size += ggml_nbytes(span.t);
+    }
+
+    buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_data.get(), buft));
+    if (!buf) {
+        throw std::runtime_error(mtmd_format("%s: failed to allocate weights buffer (%s)\n", __func__, ggml_backend_buft_name(buft)));
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    if (no_alloc) {
+        LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, file_spans.size());
+        return;
+    }
+
+    std::vector<uint8_t> read_buf;
+    size_t data_loaded = 0;
+    for (const auto & span : file_spans) {
+        ggml_tensor * cur = span.t;
+        fin.seekg(span.offs, std::ios::beg);
+        if (!fin) {
+            throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, cur->name));
+        }
+        size_t num_bytes = ggml_nbytes(cur);
+        if (ggml_backend_buft_is_host(buft)) {
+            // for the CPU and Metal backend, we can read directly into the tensor
+            fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
+        } else {
+            // read into a temporary buffer first, then copy to device memory
+            read_buf.resize(num_bytes);
+            fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+        }
+        if (!fin) {
+            throw std::runtime_error(mtmd_format("%s: failed to read tensor %s\n", __func__, cur->name));
+        }
+        if (!ggml_backend_buft_is_host(buft)) {
+            ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+        }
+        data_loaded += num_bytes;
+        if (total_data_size > 0 && !on_progress((float)data_loaded / (float)total_data_size)) {
+            throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
+        }
+    }
+    LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, file_spans.size(), fname.c_str());
+
+    if (buft_dev != nullptr) {
+        weight_spans.clear();
+        for (const auto & span : file_spans) {
+            GGML_ASSERT(span.t->data != nullptr && "vram_swap weight tensor has no data");
+            weight_spans.push_back({span.t, span.t->data, ggml_nbytes(span.t)});
+        }
+    }
+}
 
 bool mtmd_model::weights_to_device() {
     if (buf_dev.get() != nullptr || buft_dev == nullptr || weight_spans.empty() || buf.get() == nullptr) {

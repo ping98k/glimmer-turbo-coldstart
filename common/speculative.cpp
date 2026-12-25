@@ -3728,17 +3728,23 @@ struct common_speculative_init_result::impl {
     llama_context_ptr context;
 };
 
+llama_model_ptr common_speculative_load_model(common_params & params) {
+    LOG_INF("%s: loading draft model '%s'\n", __func__, params.speculative.draft.mparams.path.c_str());
+
+    return llama_model_ptr(common_model_load(params.speculative.draft.mparams.get_paths(), common_model_params_to_llama(params)));
+}
+
 common_speculative_init_result::common_speculative_init_result(
     common_params & params,
       llama_model * model_tgt,
-    llama_context * ctx_tgt) :
+    llama_context * ctx_tgt,
+  llama_model_ptr   model_dft) :
     pimpl(new impl{}) {
     const bool has_draft = params.speculative.has_dft();
     const bool spec_mtp = std::find(params.speculative.types.begin(),
                                     params.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
-    auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
     if (spec_mtp) {
@@ -3762,17 +3768,14 @@ common_speculative_init_result::common_speculative_init_result(
     std::string model_path;
     if (has_draft) {
         model_path = params.speculative.draft.mparams.path;
-        LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
-        llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
-        if (model_dft == NULL) {
+        pimpl->model = model_dft ? std::move(model_dft) : common_speculative_load_model(params);
+        if (!pimpl->model) {
             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
             return;
         }
 
-        pimpl->model.reset(model_dft);
-
-        llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
+        llama_context * ctx_dft = llama_init_from_model(pimpl->model.get(), cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
             return;
@@ -3804,8 +3807,8 @@ llama_context * common_speculative_init_result::context() {
     return pimpl->context.get();
 }
 
-common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
-    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
+common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt, llama_model_ptr model_dft) {
+    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt, std::move(model_dft));
 }
 
 common_speculative_output_limits common_speculative_get_output_limits(

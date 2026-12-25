@@ -2512,6 +2512,7 @@ struct llama_vocab::impl {
 
     ~impl() = default;
 
+    void load_sizes(llama_model_loader & ml, const LLM_KV & kv);
     void load(llama_model_loader & ml, const LLM_KV & kv);
 
     enum llama_vocab_type get_type() const;
@@ -2608,15 +2609,33 @@ bool llama_vocab::impl::load_bpe_ranks(const gguf_context * ctx, const LLM_KV & 
     return true;
 }
 
+void llama_vocab::impl::load_sizes(llama_model_loader & ml, const LLM_KV & kv) {
+    ml.get_key(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, n_token_types, false);
+
+    // the size does not come from the list, see load()
+    std::string tokenizer_model;
+    ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model, false);
+    if (tokenizer_model == "no_vocab" || tokenizer_model == "none") {
+        return;
+    }
+
+    const int token_idx = gguf_find_key(ml.metadata, kv(LLM_KV_TOKENIZER_LIST).c_str());
+    if (token_idx != -1 && gguf_get_kv_type(ml.metadata, token_idx) == GGUF_TYPE_ARRAY) {
+        id_to_token.resize(gguf_get_arr_n(ml.metadata, token_idx));
+    }
+}
+
 void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
     struct gguf_context * ctx = ml.metadata;
+
+    if (id_to_token.empty()) {
+        load_sizes(ml, kv);
+    }
 
     // determine vocab type
     {
         ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model);
         ml.get_key(LLM_KV_TOKENIZER_PRE,   tokenizer_pre, false);
-
-        ml.get_key(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, n_token_types, false);
 
         if (tokenizer_model == "no_vocab" || tokenizer_model == "none") {
             type = LLAMA_VOCAB_TYPE_NONE;
@@ -2634,8 +2653,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             uint32_t n_tokens = 0;
             if (ml.get_key(LLM_KV_VOCAB_SIZE, n_tokens, false)) {
                 LLAMA_LOG_WARN("%s: adding %u dummy tokens\n", __func__, n_tokens);
-                id_to_token.resize(n_tokens);
             }
+            id_to_token.resize(n_tokens);
 
             return;
         }
@@ -3197,7 +3216,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         toktypes = (const int * ) gguf_get_arr_data(ctx, toktype_idx);
     }
 
-    id_to_token.resize(n_tokens);
+    GGML_ASSERT(id_to_token.size() == n_tokens);
     token_to_id.reserve(n_tokens);
 
     for (uint32_t i = 0; i < n_tokens; i++) {
@@ -4707,6 +4726,10 @@ llama_vocab::llama_vocab() : pimpl(new impl(*this)) {
 }
 
 llama_vocab::~llama_vocab() = default;
+
+void llama_vocab::load_sizes(llama_model_loader & ml, const LLM_KV & kv) {
+    pimpl->load_sizes(ml, kv);
+}
 
 void llama_vocab::load(llama_model_loader & ml, const LLM_KV & kv) {
     pimpl->load(ml, kv);

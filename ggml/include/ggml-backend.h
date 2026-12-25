@@ -236,6 +236,8 @@ extern "C" {
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Preprocess a graph before scheduling, e.g. to prefetch supports_op results for all nodes so that later calls are cheap
     typedef void                         (*ggml_backend_dev_graph_preprocess_t)(ggml_backend_dev_t device, const struct ggml_cgraph * graph);
+    // Lend device memory to keep unpacked weights for the next nodes that use them, each call drops the old content, n_tensors = 0 ends it
+    typedef void                         (*ggml_backend_set_weight_cache_t)(ggml_backend_t backend, struct ggml_tensor * const * tensors, int n_tensors);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)

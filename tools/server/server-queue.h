@@ -45,6 +45,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<int64_t(void)>              callback_idle_start;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -109,6 +110,12 @@ public:
     // tasks declined by callback_new_task are put back in the queue once this returns
     void yield_to_queue(std::function<void()> && work);
 
+    // false after terminate()
+    bool is_running() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return running;
+    }
+
     // for metrics
     size_t queue_tasks_deferred_size() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -131,6 +138,12 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // Register the function that returns the earliest start of the idle time (ms), for work that is not a task
+    // note: caller will hold mutex_tasks while calling the callback
+    void on_idle_start(std::function<int64_t(void)> callback) {
+        callback_idle_start = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

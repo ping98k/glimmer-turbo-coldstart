@@ -1051,6 +1051,12 @@ struct llama_model {
     // the largest weights buffer on the device, nullptr if there is none
     ggml_backend_buffer_t largest_buffer(ggml_backend_dev_t dev) const;
 
+    // see llama_model_n_layer_loaded()
+    int32_t n_layer_loaded() const;
+
+    // wait until the input and n_layer layers are loaded, or everything if negative, false if the load failed
+    bool wait_loaded(int32_t n_layer = -1) const;
+
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
     size_t lazy_size() const;
 

@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <future>
 #include <stdexcept>
 #include <vector>
 
@@ -314,12 +315,13 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params, bool use_q4u = true) {
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
         ml.lazy.mode = params.lazy_mode;
+        ml.use_q4u   = use_q4u;
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
@@ -351,14 +353,30 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         if (model->arch == LLM_ARCH_CLIP) {
             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
         }
-        try {
-            model->load_vocab(ml);
-        } catch(const std::exception & e) {
-            throw std::runtime_error("error loading model vocabulary: " + std::string(e.what()));
+        const auto load_vocab = [&]() {
+            try {
+                model->load_vocab(ml);
+            } catch(const std::exception & e) {
+                throw std::runtime_error("error loading model vocabulary: " + std::string(e.what()));
+            }
+        };
+
+        // the tensors only need the size of the vocabulary, so it is loaded at the same time if the start must be fast
+        std::future<void> vocab_task;
+        if (params.load_async && !params.vocab_only) {
+            model->vocab.load_sizes(ml, LLM_KV(model->arch));
+            if (model->vocab.n_tokens() > 0) {
+                vocab_task = std::async(std::launch::async, load_vocab);
+            }
+        }
+        if (!vocab_task.valid()) {
+            load_vocab();
         }
 
         model->load_stats(ml);
-        model->print_info();
+        if (!vocab_task.valid()) {
+            model->print_info();
+        }
 
         if (params.vocab_only) {
             LLAMA_LOG_INFO("%s: vocab only - skipping tensors\n", __func__);
@@ -369,11 +387,20 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             return {-2, nullptr};
         }
 
+        if (vocab_task.valid()) {
+            vocab_task.get();
+            model->print_info();
+        }
+
         return {0, model_ptr.release()};
+    } catch (const llama_q4u_error & err) {
+        LLAMA_LOG_WARN("%s: %s, loading the model again without Q4_U\n", __func__, err.what());
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
         return {-1, nullptr};
     }
+
+    return llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params, /*use_q4u =*/ false);
 }
 
 static struct llama_model * llama_model_load_from_file_impl(
@@ -490,6 +517,9 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
 }
 
 void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
+    if (!model->wait_loaded()) {
+        return;
+    }
     llama_model_saver ms(model);
     ms.add_kv_from_model();
     ms.add_tensors_from_model();

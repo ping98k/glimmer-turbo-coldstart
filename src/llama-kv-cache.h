@@ -169,6 +169,7 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -444,6 +445,9 @@ public:
     //
 
     uint32_t get_n_kv() const;
+
+    // the cells of the current ubatch
+    const llama_kv_cache::slot_info & get_slot_info() const;
 
     // the mask of a draft tree can be expanded on the device, see ggml_tree_mask()
     bool    use_tree_mask(const llama_ubatch & ubatch) const;

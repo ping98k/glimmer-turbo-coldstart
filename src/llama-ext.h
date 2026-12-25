@@ -8,6 +8,7 @@
 #include "llama-arch.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -37,6 +38,9 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
+// true if the memory is a plain KV cache, with or without SWA: any part of a sequence can be removed from it
+LLAMA_API bool llama_memory_is_plain_kv(const struct llama_context * ctx);
+
 // true when KV cells may be shared between slots without kv_rows: either the
 // context uses kv_rows, or the cascade mask-free path (GLIMMER_CASCADE_ATTN
 // and GLIMMER_MASK_FREE enabled) can attend shared cells on a unified cache
@@ -53,6 +57,31 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_tokens,
         uint32_t n_seqs,
         uint32_t n_outputs);
+
+// Read the header of a model file in the background. The next load of this file takes it.
+LLAMA_API void llama_model_prefetch_header(const char * path_model);
+
+// a batch of llama_decode_layers()
+struct llama_layers_batch {
+    int32_t n_tokens;   // at most n_ubatch
+    bool    keep_state; // the callback of this batch saves the state of the sequence
+};
+
+// Decode a part of a prompt layer by layer: a layer reads all batches, then the next layer starts. The result is the same as with one llama_decode() for each batch.
+// The device unpacks quantized weights only once, and the first layers can start while the other weights are still loading, see llama_model_params.load_async.
+// The tokens get the positions from pos0 on, where the sequence ends, and have no outputs. The run stops when the callback returns false.
+//   callback(-1): called after each layer
+//   callback(i):  called for each batch, in order, after all layers. The memory and the buffer of llama_set_embeddings_layer_inp_dev() are then as after llama_decode() with this batch
+// Returns the number of batches that were decoded, the first ones, or 0 if this is not possible (use llama_decode() then).
+// Returns -1 on error or if it was stopped. The sequence then ends at pos0 again, but its last cells in a sliding window can be missing.
+LLAMA_API int32_t llama_decode_layers(
+             struct llama_context * ctx,
+                const llama_token * tokens,
+                        llama_pos   pos0,
+                     llama_seq_id   seq_id,
+  const struct llama_layers_batch * batches,
+                          int32_t   n_batches,
+        const std::function<bool(int32_t i)> & callback);
 
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);

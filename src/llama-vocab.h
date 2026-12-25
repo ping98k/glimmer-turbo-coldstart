@@ -117,6 +117,9 @@ struct llama_vocab {
     llama_vocab();
     ~llama_vocab();
 
+    // load() reads the sizes too, but with this the tensors can be created while it runs in another thread
+    void load_sizes(llama_model_loader & ml, const LLM_KV & kv);
+
     void load(llama_model_loader & ml, const LLM_KV & kv);
 
     std::string get_tokenizer_model() const;

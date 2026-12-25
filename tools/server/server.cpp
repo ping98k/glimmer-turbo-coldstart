@@ -12,12 +12,14 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 #include "log.h"
 
 #include <algorithm>
 #include <atomic>
 #include <clocale>
 #include <exception>
+#include <future>
 #include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -128,7 +130,7 @@ static server_role_type server_role_detect(const common_params & params, server_
 }
 
 // adjust the params for the role; returns false on a configuration error
-static bool server_prepare_params(common_params & params, server_role_type role_type) {
+static bool server_prepare_params(common_params & params, server_role_type role_type, std::future<common_gguf_info> & gguf_info) {
     if (role_type != SERVER_ROLE_ROUTER && !params.service_sock.empty()) {
         SRV_ERR("%s", "--service-sock needs router mode, remove the model options (-m, -hf, ...) and spawn models through the service\n");
         return false;
@@ -147,7 +149,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
         // TODO: handle the -hf case: model.path is empty until the model is downloaded, so enc-dec models
         //       from the hub are only caught after loading, in server_context_impl::load_model()
-        if (!params.model.path.empty() && params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+        if (gguf_info.valid() && gguf_info.get().is_enc_dec) {
             SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
             params.n_parallel = 1;
         }
@@ -404,7 +406,19 @@ struct server_signal_handlers {
         sigaction(SIGTERM, &sigint_action, NULL);
 #elif defined (_WIN32)
         auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
-            return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
+            if (ctrl_type != CTRL_C_EVENT && ctrl_type != CTRL_BREAK_EVENT && ctrl_type != CTRL_CLOSE_EVENT) {
+                return false;
+            }
+            if (ctrl_type == CTRL_CLOSE_EVENT) {
+                // the window was closed: the system kills the process when this returns, or after 5 seconds
+                // a stop that is already running uses this time
+                if (!is_terminating.test_and_set()) {
+                    shutdown_handler(SIGINT);
+                }
+                Sleep(INFINITE);
+            }
+            signal_handler(SIGINT);
+            return true;
         };
         SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
@@ -937,8 +951,24 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // this call blocks the main thread until queue_tasks.terminate() is called
     ctx_server.start_loop();
 
+    const bool load_failed = ctx_server.is_load_failed();
+    if (load_failed) {
+        notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
+    }
+
     clean_up();
     ctx_http.join();
+
+    if (load_failed) {
+        SRV_ERR("%s", "exiting due to model loading error\n");
+        if (monitor_thread.joinable()) {
+            // the thread waits for the router, and the router waits for the exit of this process
+            common_log_flush(common_log_main());
+            std::_Exit(1);
+        }
+        return 1;
+    }
+
     if (monitor_thread.joinable()) {
         monitor_thread.join();
     }
@@ -974,11 +1004,21 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 
     const server_role_type role_type = server_role_detect(params, role);
 
+    if (role_type == SERVER_ROLE_INSTANCE && !params.model.path.empty() && params.load_async) {
+        llama_model_prefetch_header(params.model.path.c_str());
+    }
+
+    // the check needs the whole header of the file, read it while the devices are initialized
+    std::future<common_gguf_info> gguf_info;
+    if (role_type != SERVER_ROLE_ROUTER && !params.model.path.empty() && params.n_parallel != 1) {
+        gguf_info = std::async(std::launch::async, common_get_gguf_info, params.model.path);
+    }
+
     // only an instance loads a model; the others must not touch the GPU, so skip the
     // device enumeration for them and the CUDA primary context stays uncreated
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
 
-    if (!server_prepare_params(params, role_type)) {
+    if (!server_prepare_params(params, role_type, gguf_info)) {
         return 1;
     }
 

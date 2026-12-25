@@ -1492,6 +1492,9 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    // writes to the buffers above, so it must be destroyed before them
+    std::unique_ptr<llama_load_stream> load_stream;
+
     // bytes of the tensors that are read on demand from the mapped file
     size_t lazy_size = 0;
 
@@ -2051,7 +2054,54 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_memory(cpu_dev, &free, &total);
         prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
     }
-    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+
+    // the device if the tensors of a context stay in the mapped file, else nullptr
+    const auto get_mapped_dev = [&](const llama_model_loader::ctx_key & key, ggml_context * ctx) -> ggml_backend_dev_t {
+        // FIXME: workaround for CPU backend buft having a NULL device
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(key.buft);
+        if (!dev) {
+            dev = cpu_dev;
+        }
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+
+        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
+        const bool is_lazy_mapped = key.lazy && !ml.no_alloc;
+
+        // When every repeating layer and the output layer are on GPU, only the small input-layer
+        // tensors remain on CPU. Allocate them normally so all mmap views can be released after load.
+        size_t ctx_bytes = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            ctx_bytes += ggml_nbytes(t);
+        }
+        const bool prefer_no_host_mapping = act_gpu_layers >= n_layer_all + 1 && !is_lazy_mapped && ctx_bytes <= 4ull*1024*1024*1024;
+
+        const bool is_mapped = !prefer_no_host_mapping && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer &&
+            props.caps.buffer_from_host_ptr && key.buft == ggml_backend_dev_buffer_type(dev);
+        return is_mapped ? dev : nullptr;
+    };
+
+    // read the files directly if no tensor stays in a mapping
+    // the buffers must accept parts of tensors, some types only take whole tensors (e.g. CPU_REPACK)
+    bool use_stream = ml.use_mmap && ml.has_fnames && !ml.no_alloc && !ml.check_tensors && !use_mlock;
+    for (const auto & [key, ctx_ptr] : ml.ctx_map) {
+        use_stream = use_stream && !key.lazy && !get_mapped_dev(key, ctx_ptr.get());
+        if (use_stream && key.buft != ggml_backend_cpu_buffer_type()) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(key.buft);
+            ggml_backend_dev_props props = {};
+            if (dev) {
+                ggml_backend_dev_get_props(dev, &props);
+            }
+            use_stream = dev && key.buft == ggml_backend_dev_buffer_type(dev) && props.caps.async && props.caps.host_buffer;
+        }
+    }
+
+    if (!use_stream) {
+        if (params.load_mirror && params.load_mirror[0]) {
+            LLAMA_LOG_WARN("%s: load_mirror is ignored, the weights of this model are not read directly\n", __func__);
+        }
+        ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    }
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2078,34 +2128,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             pimpl->lazy_size += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
         }
 
-        // check if it is possible to use buffer_from_host_ptr with this buffer type
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-        if (!dev) {
-            // FIXME: workaround for CPU backend buft having a NULL device
-            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (!dev) {
-                throw std::runtime_error(format("%s: no CPU backend found", __func__));
-            }
-        }
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(dev, &props);
-        bool buffer_from_host_ptr_supported = props.caps.buffer_from_host_ptr;
-        bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
-
         std::vector<ggml_backend_buffer_ptr> bufs;
 
-        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
-        const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
-
-        // When every repeating layer and the output layer are on GPU, only the small input-layer
-        // tensors remain on CPU. Allocate them normally so all mmap views can be released after load.
-        size_t ctx_bytes = 0;
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            ctx_bytes += ggml_nbytes(t);
-        }
-        const bool prefer_no_host_mapping = act_gpu_layers >= n_layer_all + 1 && !is_lazy_mapped && ctx_bytes <= 4ull*1024*1024*1024;
-
-        if (!prefer_no_host_mapping && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (ggml_backend_dev_t dev = get_mapped_dev(ctx_key, ctx)) {
             GGML_ASSERT(!ml.no_alloc);
             has_mapped_host_tensor = true;
             const size_t max_size = ggml_get_max_tensor_size(ctx);
@@ -2202,6 +2227,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
+    if (use_stream) {
+        const auto on_progress = [&](float progress) {
+            return !params.progress_callback || params.progress_callback(progress, params.progress_callback_user_data);
+        };
+        if (!on_progress(0.0f)) {
+            return false;
+        }
+
+        std::vector<ggml_tensor *> tensors;
+        for (auto & [ctx, _] : ctx_bufs) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                tensors.push_back(t);
+            }
+        }
+        pimpl->load_stream = ml.make_stream(tensors, n_layer_all, params.load_mirror);
+
+        if (!params.load_async) {
+            while (!pimpl->load_stream->wait(INT32_MAX, 50)) {
+                if (!on_progress(pimpl->load_stream->progress())) {
+                    return false;
+                }
+            }
+            pimpl->load_stream.reset();
+        } else if (per_layer_tok_embd_s) {
+            // read at the end of this function, it is part of the input
+            pimpl->load_stream->wait(1);
+        }
+        if (!on_progress(1.0f)) {
+            return false;
+        }
+        ctx_bufs.clear();
+    }
+
     // without mmap, load non-host buffers first: their tensors go through a staging buffer, which is cheapest while the fewest weights are resident
     if (!ml.use_mmap) {
         std::stable_partition(ctx_bufs.begin(), ctx_bufs.end(), [](const auto & x) {
@@ -2217,7 +2275,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    if (use_mmap_buffer) {
+    if (use_mmap_buffer && !use_stream) {
         if (has_mapped_host_tensor) {
             for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
                 pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
@@ -2696,6 +2754,31 @@ bool llama_model::no_alloc() const {
 
 bool llama_model::no_host() const {
     return params.no_host;
+}
+
+int32_t llama_model::n_layer_loaded() const {
+    if (!pimpl->load_stream) {
+        return INT32_MAX;
+    }
+    const int32_t n_ready = pimpl->load_stream->n_ready();
+    if (n_ready < 0) {
+        return -1;
+    }
+    // the first group is the input, the last one is the output
+    return n_ready == (int32_t) hparams.n_layer_all + 2 ? INT32_MAX : std::max(0, n_ready - 1);
+}
+
+bool llama_model::wait_loaded(int32_t n_layer) const {
+    if (!pimpl->load_stream) {
+        return true;
+    }
+    try {
+        pimpl->load_stream->wait(n_layer < 0 ? INT32_MAX : n_layer + 1);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, e.what());
+        return false;
+    }
+    return true;
 }
 
 ggml_backend_buffer_t llama_model::largest_buffer(ggml_backend_dev_t dev) const {
@@ -3329,12 +3412,14 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.load_mirror                 =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.load_async                  =*/ false,
     };
 
     return result;
@@ -3765,7 +3850,18 @@ uint64_t llama_model_size(const llama_model * model) {
     return model->size();
 }
 
+bool llama_model_load_wait(const llama_model * model) {
+    return model->wait_loaded();
+}
+
+int32_t llama_model_n_layer_loaded(const llama_model * model) {
+    return model->n_layer_loaded();
+}
+
 bool llama_model_lend_begin(const llama_model * model, ggml_backend_dev_t dev) {
+    if (!model->wait_loaded()) {
+        return false;
+    }
     ggml_backend_buffer_t buf = model->largest_buffer(dev);
     if (buf == nullptr) {
         return false;
@@ -4016,6 +4112,9 @@ uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out)
     if (out == nullptr) {
         return (uint32_t) nelements;
     }
+    if (!model->wait_loaded(0)) {
+        return 0;
+    }
 
     llama_tensor_rows_to_f32(tensor, 0, tensor->ne[1], out);
 
@@ -4031,7 +4130,7 @@ bool llama_model_classifier_free_guidance(const struct llama_model * model) {
 }
 
 uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out) {
-    if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr || tokens == nullptr || out == nullptr) {
+    if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr || tokens == nullptr || out == nullptr || !model->wait_loaded(0)) {
         return 0;
     }
 

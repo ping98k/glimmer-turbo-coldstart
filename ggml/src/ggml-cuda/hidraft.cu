@@ -30,13 +30,21 @@ static constexpr int HD_LOCAL = GGML_HIDRAFT_LOCAL_TOKENS;
 static constexpr int HD_TOP  = GGML_HIDRAFT_TOP_PAGES;
 static constexpr int HD_BLOCK = GGML_HIDRAFT_BLOCK_SIZE;
 static constexpr int HD_Q_TAP = 64; // staging ring keyed by pos & 63
+static constexpr int HD_SEG_PAGES = 128;
+static constexpr int64_t HD_HOST_RAM_KEEP = (int64_t) 6 * 1024 * 1024 * 1024; // never let Win11 swap
+
+// a part of the host pages, pinned at the first use because pinning much memory takes long
+struct hidraft_segment {
+    uint16_t * host = nullptr; // pinned, mapped
+    half     * dev  = nullptr;
+    bool failed = false;
+};
 
 struct hidraft_state {
     int device = -1;
     int64_t max_positions = 0;
     int32_t page_cap = 0;
-    uint16_t * host_pages = nullptr; // pinned, mapped
-    half     * host_pages_dev = nullptr;
+    std::vector<hidraft_segment> segments; // [ceil(page_cap/HD_SEG_PAGES)]
     std::vector<int32_t> page_tag;
     int32_t * page_tags_ptr = nullptr;
 
@@ -120,6 +128,39 @@ static int64_t hd_available_host_ram() {
 #endif
 }
 
+static int32_t hd_segment_pages(const hidraft_state * st, int32_t i) {
+    return std::min(HD_SEG_PAGES, st->page_cap - i * HD_SEG_PAGES);
+}
+
+// host stays nullptr if the segment can not be allocated
+static void hd_ensure_segment(hidraft_state * st, int32_t i) {
+    hidraft_segment & seg = st->segments[i];
+    if (seg.host || seg.failed) {
+        return;
+    }
+    const size_t size = (size_t) hd_segment_pages(st, i) * HD_PAGE_BYTES;
+    if (hd_available_host_ram() < (int64_t) size + HD_HOST_RAM_KEEP ||
+        cudaHostAlloc((void **) &seg.host, size, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        seg.host   = nullptr;
+        seg.failed = true;
+        GGML_LOG_WARN("%s: failed to allocate host pages, HiDraft is not used for them\n", __func__);
+        return;
+    }
+    void * dev_ptr = nullptr;
+    if (cudaHostGetDevicePointer(&dev_ptr, seg.host, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev_ptr = seg.host; // UVA fallback
+    }
+    seg.dev = (half *) dev_ptr;
+}
+
+// the page must have a tag
+static const uint16_t * hd_host_page(const hidraft_state * st, int32_t page) {
+    const int32_t slot = page % st->page_cap;
+    return st->segments[slot / HD_SEG_PAGES].host + (size_t) (slot % HD_SEG_PAGES) * HD_PAGE * HD_TOK_ELEMS;
+}
+
 void * ggml_backend_cuda_hidraft_create(ggml_backend_t backend, int64_t max_positions) {
     if (backend == nullptr || max_positions <= 0) {
         return nullptr;
@@ -128,7 +169,7 @@ void * ggml_backend_cuda_hidraft_create(ggml_backend_t backend, int64_t max_posi
     ggml_cuda_set_device(ctx.device);
 
     const int64_t avail = hd_available_host_ram();
-    const int64_t budget_cap = avail > 0 ? std::max<int64_t>(0, avail - (int64_t) 6 * 1024 * 1024 * 1024) : (int64_t) 0;
+    const int64_t budget_cap = std::max<int64_t>(0, avail - HD_HOST_RAM_KEEP);
     const int64_t default_bytes = (int64_t) 12288 * 1024 * 1024;
     int64_t want_bytes = default_bytes;
     const char * env_mb = getenv("GLIMMER_HIDRAFT_HOST_MB");
@@ -154,22 +195,7 @@ void * ggml_backend_cuda_hidraft_create(ggml_backend_t backend, int64_t max_posi
         delete st;
         return nullptr;
     }
-    const size_t host_bytes = (size_t) st->page_cap * HD_PAGE_BYTES;
-
-    cudaError_t err = cudaHostAlloc((void **) &st->host_pages, host_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
-    if (err != cudaSuccess) {
-        (void) cudaGetLastError();
-        delete st;
-        return nullptr;
-    }
-    void * dev_ptr = nullptr;
-    err = cudaHostGetDevicePointer(&dev_ptr, st->host_pages, 0);
-    if (err != cudaSuccess) {
-        (void) cudaGetLastError();
-        st->host_pages_dev = (half *) st->host_pages; // UVA fallback
-    } else {
-        st->host_pages_dev = (half *) dev_ptr;
-    }
+    st->segments.resize((st->page_cap + HD_SEG_PAGES - 1) / HD_SEG_PAGES);
     st->page_tag.assign((size_t) st->page_cap, -1);
     st->page_tags_ptr = st->page_tag.data();
 
@@ -222,8 +248,10 @@ void ggml_backend_cuda_hidraft_destroy(void * h) {
     if (!st) {
         return;
     }
-    if (st->host_pages) {
-        (void) cudaFreeHost(st->host_pages);
+    for (hidraft_segment & seg : st->segments) {
+        if (seg.host) {
+            (void) cudaFreeHost(seg.host);
+        }
     }
     if (st->mask_host) {
         (void) cudaFreeHost(st->mask_host);
@@ -260,17 +288,20 @@ void ggml_backend_cuda_hidraft_reset(ggml_backend_t backend, void * h) {
     ggml_backend_cuda_context & ctx = *(ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(ctx.device);
     std::fill(st->page_tag.begin(), st->page_tag.end(), -1);
+    for (hidraft_segment & seg : st->segments) {
+        seg.failed = false; // try again
+    }
     (void) cudaMemsetAsync(st->q_tap_pos_dev, 0xFF, (size_t) HD_Q_TAP * sizeof(int32_t), ctx.stream());
     (void) cudaMemsetAsync(st->q_pos_dev, 0xFF, (size_t) HD_Q * sizeof(int32_t), ctx.stream());
     (void) cudaStreamSynchronize(ctx.stream());
 }
 
-// raw unrotated K/V capture into the host pinned page store (token-major F16)
+// raw unrotated K/V capture into one segment of the host pinned page store (token-major F16)
 __global__ void hidraft_capture_kv_kernel(
         const float * __restrict__ k, int64_t k_nb1, int64_t k_nb2,
         const float * __restrict__ v, int64_t v_nb1, int64_t v_nb2,
         const int32_t * __restrict__ positions, int n_tokens,
-        int layer, half * __restrict__ host_pages_dev, int page_cap) {
+        int layer, half * __restrict__ seg_pages, int seg_first, int seg_count, int page_cap) {
     const int bid = blockIdx.x;
     const int t = bid / HD_H;
     const int h = bid % HD_H;
@@ -280,13 +311,14 @@ __global__ void hidraft_capture_kv_kernel(
     const int d = threadIdx.x;
     if (d >= HD_D) return;
     const int page_id = pos / HD_PAGE;
-    const int slot = page_id % page_cap;
+    const int slot = page_id % page_cap - seg_first;
+    if (slot < 0 || slot >= seg_count) return;
     const int inpage = pos % HD_PAGE;
     const float * ksrc = (const float *) ((const char *) k + (int64_t) t * k_nb2 + (int64_t) h * k_nb1);
     const float * vsrc = (const float *) ((const char *) v + (int64_t) t * v_nb2 + (int64_t) h * v_nb1);
     const size_t tok_off = ((size_t) slot * HD_PAGE + (size_t) inpage) * (size_t) HD_TOK_ELEMS;
     const size_t lay_off = (size_t) layer * (2 * HD_H * HD_D);
-    half * dst = host_pages_dev + tok_off + lay_off + (size_t) h * HD_D + d;
+    half * dst = seg_pages + tok_off + lay_off + (size_t) h * HD_D + d;
     dst[0] = __float2half_rn(ksrc[d]);
     dst[HD_H * HD_D] = __float2half_rn(vsrc[d]);
 }
@@ -335,16 +367,26 @@ void ggml_backend_cuda_hidraft_capture_kv(ggml_backend_t backend, void * h,
     if (!hd_ensure(&st->tmp_pos_dft_dev, st->tmp_pos_dft_cap, n_tokens, "tmp_pos_dft")) return;
     (void) cudaMemcpyAsync(st->tmp_pos_dft_dev, positions, (size_t) n_tokens * sizeof(int32_t),
             cudaMemcpyHostToDevice, ctx.stream());
+    std::vector<int32_t> segments;
     for (int32_t i = 0; i < n_tokens; ++i) {
         const int32_t pos = positions[i];
         if (pos < 0) continue;
         const int32_t page_id = pos / HD_PAGE;
-        st->page_tag[page_id % st->page_cap] = page_id;
+        const int32_t slot = page_id % st->page_cap;
+        const int32_t i_seg = slot / HD_SEG_PAGES;
+        if (std::find(segments.begin(), segments.end(), i_seg) == segments.end()) {
+            segments.push_back(i_seg);
+            hd_ensure_segment(st, i_seg);
+        }
+        st->page_tag[slot] = st->segments[i_seg].host ? page_id : -1;
     }
-    hidraft_capture_kv_kernel<<<dim3((unsigned) (n_tokens * HD_H)), 128, 0, ctx.stream()>>>(
-            (const float *) k->data, k->nb[1], k->nb[2],
-            (const float *) v->data, v->nb[1], v->nb[2],
-            st->tmp_pos_dft_dev, n_tokens, layer, st->host_pages_dev, st->page_cap);
+    for (const int32_t i_seg : segments) {
+        if (!st->segments[i_seg].host) continue;
+        hidraft_capture_kv_kernel<<<dim3((unsigned) (n_tokens * HD_H)), 128, 0, ctx.stream()>>>(
+                (const float *) k->data, k->nb[1], k->nb[2],
+                (const float *) v->data, v->nb[1], v->nb[2],
+                st->tmp_pos_dft_dev, n_tokens, layer, st->segments[i_seg].dev, i_seg * HD_SEG_PAGES, hd_segment_pages(st, i_seg), st->page_cap);
+    }
     (void) cudaGetLastError();
 }
 
@@ -777,7 +819,7 @@ bool ggml_backend_cuda_hidraft_stage(ggml_backend_t backend, void * h,
     if (!far_unchanged) {
         for (int32_t s = 0; s < n_selected; ++s) {
             const int32_t page = pages[s];
-            const uint16_t * src = st->host_pages + (size_t) (page % st->page_cap) * HD_PAGE * HD_TOK_ELEMS;
+            const uint16_t * src = hd_host_page(st, page);
             char * dst = kv_dst + (size_t) s * HD_PAGE * HD_TOKEN_BYTES;
             (void) cudaMemcpyAsync(dst, src, HD_PAGE_BYTES, cudaMemcpyHostToDevice, stream);
         }
@@ -788,8 +830,7 @@ bool ggml_backend_cuda_hidraft_stage(ggml_backend_t backend, void * h,
         const int32_t page = (int32_t) (pos / HD_PAGE);
         const int32_t inpage = (int32_t) (pos % HD_PAGE);
         const int32_t take = (int32_t) std::min<int64_t>(HD_PAGE - inpage, local_end - pos);
-        const uint16_t * src = st->host_pages + (size_t) (page % st->page_cap) * HD_PAGE * HD_TOK_ELEMS +
-                (size_t) inpage * HD_TOK_ELEMS;
+        const uint16_t * src = hd_host_page(st, page) + (size_t) inpage * HD_TOK_ELEMS;
         char * dst = kv_dst + (size_t) (GGML_HIDRAFT_SELECTED_TOKENS + (pos - local_start)) * HD_TOKEN_BYTES;
         (void) cudaMemcpyAsync(dst, src, (size_t) take * HD_TOKEN_BYTES, cudaMemcpyHostToDevice, stream);
         pos += take;

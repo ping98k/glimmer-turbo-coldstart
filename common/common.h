@@ -636,6 +636,8 @@ struct common_params {
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     bool load_mtp          = false; // load MTP/NextN layers
+    bool load_async        = false; // load the weights in the background, see llama_model_params.load_async
+    std::string load_mirror = "";   // directory with copies of the model files, see llama_model_params.load_mirror
 
     bool single_turn       = false; // single turn chat conversation
 

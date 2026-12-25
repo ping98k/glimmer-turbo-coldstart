@@ -7,11 +7,21 @@
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <regex>
+#include <system_error>
+#include <thread>
+
+#ifdef _WIN32
+#    define cache_fseek _fseeki64
+#else
+#    define cache_fseek fseeko
+#endif
 
 //
 // server_prompt
@@ -127,6 +137,66 @@ static void read_bytes(std::ifstream & in, void * data, size_t size) {
     }
 }
 
+// a part of a file and the memory for it
+struct file_range {
+    uint8_t * data;
+    uint64_t  size;
+    uint64_t  offs;
+};
+
+// large reads with several threads: the disk can be busy with the weights of the model, and std::ifstream reads 4 KiB at a time on Windows
+static void read_ranges(const fs::path & path, const std::vector<file_range> & ranges) {
+    static constexpr uint64_t BLOCK_SIZE  = 4*1024*1024;
+    static constexpr size_t   MAX_THREADS = 8;
+
+    std::vector<file_range> blocks;
+    for (const auto & cur : ranges) {
+        for (uint64_t i = 0; i < cur.size; i += BLOCK_SIZE) {
+            blocks.push_back({ cur.data + i, std::min(BLOCK_SIZE, cur.size - i), cur.offs + i });
+        }
+    }
+
+    const std::string name = path.u8string();
+
+    std::atomic<size_t> i_next{0};
+    std::atomic<bool>   failed{false};
+
+    const auto work = [&]() {
+        FILE * file = ggml_fopen(name.c_str(), "rb");
+        if (!file) {
+            failed = true;
+            return;
+        }
+        setvbuf(file, nullptr, _IONBF, 0);
+
+        for (size_t i = i_next++; i < blocks.size() && !failed; i = i_next++) {
+            const auto & cur = blocks[i];
+            if (cache_fseek(file, cur.offs, SEEK_SET) != 0 || fread(cur.data, 1, cur.size, file) != cur.size) {
+                failed = true;
+            }
+        }
+        fclose(file);
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(MAX_THREADS);
+    try {
+        for (size_t i = 1; i < std::min(blocks.size(), MAX_THREADS); ++i) {
+            threads.emplace_back(work);
+        }
+    } catch (const std::system_error &) {
+        // fewer threads read all blocks
+    }
+    work();
+    for (auto & thread : threads) {
+        thread.join();
+    }
+
+    if (failed) {
+        throw std::ios_base::failure("cannot read cache file");
+    }
+}
+
 static void consume_bytes(uint64_t & remaining, uint64_t size) {
     if (size > remaining) {
         throw std::runtime_error("invalid cache file size");
@@ -217,6 +287,11 @@ void server_prompt_cache_disk::refresh() {
         entry.size   = size_file;
         entry.t_used = file.last_write_time(ec);
 
+        // the clock was changed: the file must not count as newer than all others until this time comes
+        if (entry.t_used > fs::file_time_type::clock::now()) {
+            entry.t_used = fs::file_time_type::min();
+        }
+
         if (string_starts_with(name, compat + "-")) {
             const auto it = std::find_if(known.begin(), known.end(), [&entry](const auto & cur) {
                 return cur.name == entry.name && cur.size == entry.size;
@@ -246,10 +321,14 @@ void server_prompt_cache_disk::refresh() {
         entries.push_back(std::move(entry));
     }
 
+    sort_entries();
+    dir_mtime = fs::last_write_time(dir, ec);
+}
+
+void server_prompt_cache_disk::sort_entries() {
     entries.sort([](const auto & a, const auto & b) {
         return a.t_used < b.t_used;
     });
-    dir_mtime = fs::last_write_time(dir, ec);
 }
 
 size_t server_prompt_cache_disk::size() const {
@@ -276,12 +355,12 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove(
     return entries.erase(it);
 }
 
-void server_prompt_cache_disk::touch(entry_list::iterator it) {
+void server_prompt_cache_disk::touch(entry_list::iterator it, fs::file_time_type t_used) {
     std::error_code ec;
-    it->t_used = fs::file_time_type::clock::now();
+    it->t_used = t_used;
     fs::last_write_time(dir / it->name, it->t_used, ec);
 
-    entries.splice(entries.end(), entries, it);
+    sort_entries();
 }
 
 // tool calls can put the last user message several tasks back
@@ -317,7 +396,7 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
     return res;
 }
 
-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, fs::file_time_type t_used) {
     const auto & tokens = state.prompt.tokens;
 
     if (tokens.empty() || state.data.main.empty()) {
@@ -372,9 +451,21 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->name == name) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
-            touch(it);
+            touch(it, t_used);
             return true;
         }
+    }
+
+    size_t size_newer = 0;
+    for (const auto & entry : entries) {
+        if (entry.t_used > t_used) {
+            size_newer += entry.size;
+        }
+    }
+    if (limit_size > 0 && size_newer + size_file > limit_size) {
+        stats.n_skips_quota++;
+        SRV_TRC(" - no room on disk next to newer prompts, skipping the prompt with length %zu\n", tokens.size());
+        return false;
     }
 
     const int64_t t_start = ggml_time_us();
@@ -422,6 +513,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
+    fs::last_write_time(path, t_used, ec);
+
     server_prompt_cache_disk_entry entry;
     entry.name   = name;
     entry.size   = size_file;
@@ -452,6 +545,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     }
 
     entries.push_back(std::move(entry));
+    sort_entries();
     dir_mtime = fs::last_write_time(dir, ec);
 
     stats.n_saves++;
@@ -531,16 +625,24 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
 
         res.prompt.tokens = std::move(cur.tokens);
 
-        res.data.main.resize(header.size_main);
-        res.data.drft.resize(header.size_drft);
-        read_bytes(in, res.data.main.data(), header.size_main);
-        read_bytes(in, res.data.drft.data(), header.size_drft);
+        std::vector<file_range> ranges;
+        uint64_t offs = sizeof(header) + header.size_tokens;
+
+        const auto add_range = [&](auto & data, uint64_t size) {
+            data.resize(size);
+            ranges.push_back({ data.data(), size, offs });
+            offs += size;
+        };
+        add_range(res.data.main, header.size_main);
+        add_range(res.data.drft, header.size_drft);
 
         uint64_t remaining = header.size_checkpoints;
         for (uint64_t i = 0; i < header.n_checkpoints; i++) {
             server_cache_disk_checkpoint ckpt_header;
             consume_bytes(remaining, sizeof(ckpt_header));
+            in.seekg(offs);
             read_bytes(in, &ckpt_header, sizeof(ckpt_header));
+            offs += sizeof(ckpt_header);
             consume_bytes(remaining, ckpt_header.size_tgt);
             consume_bytes(remaining, ckpt_header.size_dft);
             consume_bytes(remaining, ckpt_header.size_spec);
@@ -549,18 +651,17 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
             ckpt->n_tokens = ckpt_header.n_tokens;
             ckpt->pos_min  = ckpt_header.pos_min;
             ckpt->pos_max  = ckpt_header.pos_max;
-            ckpt->data_tgt.resize(ckpt_header.size_tgt);
-            ckpt->data_dft.resize(ckpt_header.size_dft);
-            ckpt->data_spec.resize(ckpt_header.size_spec);
-            read_bytes(in, ckpt->data_tgt.data(), ckpt_header.size_tgt);
-            read_bytes(in, ckpt->data_dft.data(), ckpt_header.size_dft);
-            read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
+            add_range(ckpt->data_tgt,  ckpt_header.size_tgt);
+            add_range(ckpt->data_dft,  ckpt_header.size_dft);
+            add_range(ckpt->data_spec, ckpt_header.size_spec);
 
             res.prompt.checkpoints.push_back(std::move(ckpt));
         }
         if (remaining != 0) {
             throw std::runtime_error("invalid checkpoint size");
         }
+
+        read_ranges(dir / it->name, ranges);
     } catch (const std::ios_base::failure & e) {
         SRV_WRN("skipping '%s': %s\n", it->name.c_str(), e.what());
         return false;
@@ -579,7 +680,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
     stats.size_loaded += it->size;
     stats.t_load      += ggml_time_us() - t_start;
 
-    touch(it);
+    touch(it, fs::file_time_type::clock::now());
 
     state = std::move(res);
 
@@ -741,20 +842,23 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
+void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state, fs::file_time_type t_used) {
     if (disk) {
-        disk->save(state);
+        disk->save(state, t_used);
     }
 }
 
 void server_prompt_cache::flush_to_disk() {
-    for (const auto & state : states) {
-        save_to_disk(state);
+    // the newest first, the system can end the process before all of them are written
+    fs::file_time_type t_used = fs::file_time_type::clock::now();
+    for (auto it = states.rbegin(); it != states.rend(); ++it) {
+        save_to_disk(*it, t_used);
+        t_used -= std::chrono::milliseconds(1);
     }
 }
 
 void server_prompt_cache::pop_oldest() {
-    save_to_disk(states.front());
+    save_to_disk(states.front(), fs::file_time_type::clock::now());
     states.pop_front();
 }
 

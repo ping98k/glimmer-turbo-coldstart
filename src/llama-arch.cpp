@@ -1603,6 +1603,15 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     }
 }
 
+bool llm_arch_supports_graph_part(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_MUSE_GLIMMER:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_APERTUS:

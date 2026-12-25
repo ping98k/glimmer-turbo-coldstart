@@ -203,7 +203,7 @@ struct common_speculative_deleter {
 typedef std::unique_ptr<common_speculative, common_speculative_deleter> common_speculative_ptr;
 
 struct common_speculative_init_result {
-    common_speculative_init_result(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
+    common_speculative_init_result(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt, llama_model_ptr model_dft);
     ~common_speculative_init_result();
 
     llama_model   * model();
@@ -216,4 +216,8 @@ private:
 
 using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_init_result>;
 
-common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
+// the draft model does not need the target, so another thread can load it (params: see common_base_params_to_speculative)
+llama_model_ptr common_speculative_load_model(common_params & params);
+
+// model_dft: the result of common_speculative_load_model(), or nullptr to load it here
+common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt, llama_model_ptr model_dft = nullptr);

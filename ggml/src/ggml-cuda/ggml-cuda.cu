@@ -4524,6 +4524,20 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// see ggml_backend_set_weight_cache_t
+static void ggml_backend_cuda_set_weight_cache(ggml_backend_t backend, ggml_tensor * const * tensors, int n_tensors) {
+    ggml_cuda_weight_cache & cache = ((ggml_backend_cuda_context *) backend->context)->weight_cache;
+
+    cache.regions.clear();
+    cache.entries.clear();
+
+    for (int i = 0; i < n_tensors; ++i) {
+        char * begin = (char *) GGML_PAD((uintptr_t) tensors[i]->data, 256);
+        char * end   = (char *) tensors[i]->data + ggml_nbytes(tensors[i]);
+        cache.regions.push_back({ begin, (size_t) (end - begin) });
+    }
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_top_k_async") == 0) {
@@ -4579,6 +4593,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_comm_init_rank;
     }
 #endif // GGML_USE_NCCL
+    if (strcmp(name, "ggml_backend_set_weight_cache") == 0) {
+        return (void *)ggml_backend_cuda_set_weight_cache;
+    }
     if (strcmp(name, "ggml_backend_buffer_lend_begin") == 0) {
         return (void *)ggml_backend_cuda_buffer_lend_begin;
     }

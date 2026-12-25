@@ -464,6 +464,11 @@ struct server_slot_stats {
         GGML_ASSERT(t_start == 0);
         t_start = ggml_time_us();
     }
+    // the slot has to wait before it can process its first token
+    void delay_prompt_start() {
+        GGML_ASSERT(t_start > 0 && n_prompt_processed == 0);
+        t_start = ggml_time_us();
+    }
     void set_prompt_last(int64_t t_us) {
         GGML_ASSERT(t_start > 0);
         t_prompt_last = t_us;

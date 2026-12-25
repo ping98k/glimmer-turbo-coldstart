@@ -184,6 +184,53 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
     return scratch;
 }
 
+// memory that keeps unpacked weights, see ggml_backend_set_weight_cache_t
+struct ggml_cuda_weight_cache {
+    struct region {
+        char * data;
+        size_t size;
+    };
+    struct entry {
+        const void * weights;
+        int          part;
+        size_t       size;
+        char       * data;
+    };
+
+    std::vector<region> regions; // free parts
+    std::vector<entry>  entries;
+
+    // memory for this part of the weights, nullptr if there is no room
+    // found: a node before has already filled it
+    void * get(const void * weights, const int part, const size_t size, bool & found) {
+        found = false;
+        for (const entry & cur : entries) {
+            if (cur.weights == weights && cur.part == part && cur.size == size) {
+                found = true;
+                return cur.data;
+            }
+        }
+
+        // the smallest region with enough room
+        const size_t size_pad = GGML_PAD(size, 256);
+        region * best = nullptr;
+        for (region & cur : regions) {
+            if (cur.size >= size_pad && (best == nullptr || cur.size < best->size)) {
+                best = &cur;
+            }
+        }
+        if (best == nullptr) {
+            return nullptr;
+        }
+
+        char * data = best->data;
+        best->data += size_pad;
+        best->size -= size_pad;
+        entries.push_back({ weights, part, size, data });
+        return data;
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -198,6 +245,8 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    ggml_cuda_weight_cache weight_cache;
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;

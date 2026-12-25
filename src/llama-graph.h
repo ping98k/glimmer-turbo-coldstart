@@ -896,6 +896,26 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// a graph with the layers [il_begin, il_end) only, see llama_context::decode_layers()
+struct llm_graph_part {
+    int32_t il_begin = 0;
+    int32_t il_end   = 0;
+
+    // the input of layer il_begin, then gets the input of layer il_end
+    // not read for the first layer, not written at the end of the model
+    ggml_tensor * state = nullptr;
+
+    // if set, the graph ends before the last norm of a layer: state has the input of this norm, state_add the residual
+    // backends can compute the last norm, the sum and the first norm of the next layer with one kernel that has another rounding
+    ggml_tensor * state_add = nullptr;
+
+    std::vector<ggml_tensor *> layer_inp; // [n_layer] get the enabled layer inputs, nullptr for the other layers
+
+    // inputs that have their data already, all parts of a batch use the same ones
+    ggml_tensor                  * inp_pos  = nullptr;
+    llm_graph_input_attn_kv_iswa * inp_attn = nullptr;
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -948,9 +968,15 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    const llm_graph_part * part = nullptr; // nullptr: all layers
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
+        if (part || other.part) {
+            return false;
+        }
+
         // first check the ubatch
         bool can_reuse_ubatch =
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
@@ -1217,6 +1243,8 @@ struct llm_graph_context {
     ggml_tensor * hidraft_kv;
     ggml_tensor * hidraft_mask;
     const llama_weight_scales * w_scales;
+
+    const llm_graph_part * part;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

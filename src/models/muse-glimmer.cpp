@@ -67,17 +67,37 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
-    inpL = build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS, -1);
-    cb(inpL, "embd_norm", -1);
+    const int il_begin = part ? part->il_begin : 0;
+    const int il_end   = part ? part->il_end   : n_layer;
 
-    ggml_tensor * inp_pos = build_inp_pos();
-    auto * inp_attn = build_attn_inp_kv_iswa();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    if (il_begin == 0) {
+        inpL = build_inp_embd(model.tok_embd);
+        inpL = build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS, -1);
+        cb(inpL, "embd_norm", -1);
+    } else if (part->state_add) {
+        cur  = ggml_rms_norm(ctx0, part->state, post_norm_eps);
+        cur  = ggml_mul(ctx0, cur, model.layers[il_begin - 1].ffn_post_norm);
+        inpL = ggml_add(ctx0, cur, part->state_add);
+        inpL = build_cvec(inpL, il_begin - 1);
+        cb(inpL, "l_out", il_begin - 1);
+    } else {
+        inpL = part->state;
+    }
+
+    // the copies come after the layer, they would separate the nodes of one kernel
+    const auto copy_layer_inp = [&](int il) {
+        if (part && part->layer_inp[il]) {
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, res->t_layer_inp[il], part->layer_inp[il]));
+        }
+    };
+
+    ggml_tensor * inp_pos = part ? part->inp_pos : build_inp_pos();
+    auto * inp_attn = part ? part->inp_attn : build_attn_inp_kv_iswa();
+    ggml_tensor * inp_out_ids = il_end == n_layer ? build_inp_out_ids() : nullptr;
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = il_begin; il < il_end; ++il) {
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
         res->t_layer_inp[il] = inpL;
 
@@ -166,6 +186,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
+        if (part && part->state_add && il + 1 == il_end && il_end < n_layer) {
+            ggml_build_forward_expand(gf, cur);
+            copy_layer_inp(il);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur,     part->state));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ffn_inp, part->state_add));
+            return;
+        }
+
         cur = ggml_rms_norm(ctx0, cur, post_norm_eps);
         cur = ggml_mul(ctx0, cur, model.layers[il].ffn_post_norm);
         cb(cur, "ffn_post_norm", il);
@@ -174,7 +202,17 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
+        if (part) {
+            ggml_build_forward_expand(gf, cur);
+            copy_layer_inp(il);
+        }
+
         inpL = cur;
+    }
+
+    if (il_end < n_layer) {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, inpL, part->state));
+        return;
     }
 
     cur = inpL;

@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -174,6 +175,15 @@ struct llama_context {
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
+    // see llama_decode_layers()
+    int32_t decode_layers(
+             const llama_token * tokens,
+                     llama_pos   pos0,
+                  llama_seq_id   seq_id,
+      const llama_layers_batch * batches,
+                       int32_t   n_batches,
+            const std::function<bool(int32_t i)> & callback);
+
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
@@ -308,6 +318,12 @@ public:
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+
+    // reserve the worst-case graph again, after the scheduler was used for other graphs
+    void graph_reserve_worst();
+
+    // see llama_model::wait_loaded(), also for the model of ctx_other
+    bool wait_weights(int32_t n_layer) const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -506,6 +522,9 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // number of layers that the graphs of decode_layers() use, graph_compute() waits for their weights (-1: all)
+    int32_t n_layer_wait = -1;
 
     // the batches of a speculative step alternate between a few shapes (tree sizes, feature injection of a DFlash draft context):
     // each shape keeps its own scheduler and results, so that none is rebuilt every step. The compute buffers are shared

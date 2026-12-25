@@ -1978,7 +1978,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         common_set_adapter_lora(lctx, params.lora_adapters);
     }
 
-    if (params.warmup) {
+    // an empty run would wait for the weights that are still loading
+    if (params.warmup && llama_model_n_layer_loaded(model) == INT32_MAX) {
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 
         std::vector<llama_token> tmp;
@@ -2067,6 +2068,11 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     }
 
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+
+    // the check below would wait for all weights
+    if (llama_model_n_layer_loaded(llama_get_model(ctx)) != INT32_MAX && llama_memory_is_plain_kv(ctx)) {
+        return res;
+    }
 
     llama_memory_clear(mem, true);
 
@@ -2206,6 +2212,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    mparams.load_async                  = params.load_async;
+    mparams.load_mirror                 = params.load_mirror.empty() ? nullptr : params.load_mirror.c_str();
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;

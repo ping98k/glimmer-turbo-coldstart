@@ -359,6 +359,9 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // directory on another disk with copies of the model files, the weights are read from both disks at the same time (NULL = none)
+        const char * load_mirror;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -366,6 +369,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool load_async;      // return before the weights are loaded, the functions that use them wait, see llama_model_load_wait()
     };
 
     struct llama_sampler_seq_config {
@@ -1165,6 +1169,13 @@ extern "C" {
     // The context must be synchronized by the caller; this function
     // synchronizes the scheduler family itself.
     LLAMA_API void llama_sched_release(struct llama_context * ctx);
+
+    // With llama_model_params.load_async, wait until the weights are loaded. The progress callback already gets 1.0 when the model is returned.
+    // Returns false if the weights cannot be loaded, the model is unusable then.
+    LLAMA_API bool llama_model_load_wait(const struct llama_model * model);
+
+    // Number of layers from the first one on that are loaded, INT32_MAX if all weights are loaded, -1 if they cannot be loaded. Does not wait.
+    LLAMA_API int32_t llama_model_n_layer_loaded(const struct llama_model * model);
 
     // Lend the memory of the model weights on this device to the buffers that
     // the calling thread allocates, until llama_model_lend_end(). The weights

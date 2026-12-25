@@ -563,6 +563,34 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("shared, tmp file removed", !fs::exists(path_tmp));
     }
 
+    {
+        // room for two files, the newest prompt is saved first
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
+        const auto now = fs::file_time_type::clock::now();
+
+        t.assert_true("time, save the newest", disk.save(make_cache_state(n_tok, 1, 1000), now));
+        t.assert_true("time, save an older one", disk.save(make_cache_state(n_tok, 2, 1000), now - std::chrono::seconds(1)));
+        t.assert_equal("time, oldest first", 2, disk.get_entries().front().tokens[n_tok - 1]);
+        t.assert_true("time, no room next to newer files", !disk.save(make_cache_state(n_tok, 3, 1000), now - std::chrono::seconds(2)));
+        t.assert_equal("time, newer files kept", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("time, no eviction", (uint64_t) 0, disk.get_stats().n_evictions);
+
+        // the time of the file is the time of the last use after a restart too
+        server_prompt_cache_disk restarted(dir.string(), compat, 4000, false);
+        t.assert_equal("time, oldest first after a restart", 2, restarted.get_entries().front().tokens[n_tok - 1]);
+
+        // the clock was ahead when these files were saved
+        for (const auto & entry : disk.get_entries()) {
+            fs::last_write_time(dir / entry.name, now + std::chrono::hours(1));
+        }
+        t.assert_true("time, save next to files from the future", disk.save(make_cache_state(n_tok, 4, 1000)));
+        t.assert_equal("time, a file from the future is removed first", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("time, new file is the newest", 4, disk.get_entries().back().tokens[n_tok - 1]);
+    }
+
     fs::remove_all(dir);
 }
 

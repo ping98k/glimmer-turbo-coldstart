@@ -137,6 +137,8 @@ struct mtmd_context_params {
 
     bool vram_swap; // stage the weights on the host and swap them in/out of VRAM around each encode
                     // the VRAM is borrowed from the weights of the text model if the backend supports it
+    bool load_async; // with vram_swap and a vision-only mmproj: a thread reads the weights after the
+                     // ones of the text model, the warmup runs at the first encode
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -151,9 +153,13 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
+// with load_async: 1 if the weights are loaded, 0 if the thread still reads them, -1 if they cannot be loaded
+MTMD_API int32_t mtmd_load_state(const mtmd_context * ctx);
+
 // whether an encode uses the memory of the text model weights (vram_swap)
-// if true, the text contexts must be synchronized before the encode, but they can keep their compute buffers
-MTMD_API bool mtmd_borrows_model_memory(const mtmd_context * ctx);
+// the text contexts must be synchronized before this call, and they can keep their compute buffers if it is true
+// with load_async, the first call waits for the weights and does the rest of the setup
+MTMD_API bool mtmd_borrows_model_memory(mtmd_context * ctx);
 
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk

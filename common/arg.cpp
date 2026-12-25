@@ -2766,6 +2766,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_RPC"));
     add_opt(common_arg(
+        {"--load-async"},
+        {"--no-load-async"},
+        "accept requests while the weights are still loading in the background. If the model supports it, "
+        "the layers that are loaded already read the start of the first prompt. The server exits if the weights cannot be loaded (default: disabled)",
+        [](common_params & params, bool value) {
+            params.load_async = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOAD_ASYNC"));
+    add_opt(common_arg(
+        {"--load-mirror"}, "PATH",
+        "directory on another disk with copies of the model files. The weights are read from both disks at the same time. "
+        "A copy must keep the size and the time of the last change of the original file (default: none)",
+        [](common_params & params, const std::string & value) {
+            params.load_mirror = value;
+        }
+    ).set_env("LLAMA_ARG_LOAD_MIRROR"));
+    add_opt(common_arg(
         {"-lm", "--load-mode"}, "MODE",
         "model loading mode (default: auto)\n"
         "- auto: mmap, unless a device does not support it\n"

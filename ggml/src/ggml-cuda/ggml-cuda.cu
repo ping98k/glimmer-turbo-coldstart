@@ -1,6 +1,8 @@
+#include "ggml-lprof.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-hidraft.h"
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common-arch.cuh"
@@ -8,6 +10,7 @@
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
+#include "ggml-cuda/smallops.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -34,6 +37,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/u4.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -60,6 +64,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/dflash2.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -1045,10 +1050,144 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+// lends the memory of a weights buffer to other buffers for a short time
+// - before a range is handed out for the first time, its data is copied to host memory
+// - lend_end copies the data back to the same addresses, so graphs that use the weights stay valid
+struct ggml_cuda_lender {
+    struct range {
+        size_t begin;
+        size_t end;
+    };
+    struct segment {
+        size_t offset;
+        size_t size;
+        void * host;
+        bool   pinned;
+    };
+
+    static constexpr size_t alignment = 4096;
+
+    int    device;
+    char * base;
+    size_t size;
+
+    std::mutex           mutex;
+    std::vector<range>   live;  // ranges in use, sorted by begin
+    std::vector<segment> saved; // host copy of [0, saved_end), kept for the next time
+    size_t               saved_end = 0;
+    size_t               used_end  = 0; // end of the range that lend_end must restore
+
+    ggml_cuda_lender(int device, void * base, size_t size) : device(device), base((char *) base), size(size) {}
+
+    ~ggml_cuda_lender() {
+        for (auto & s : saved) {
+            if (s.pinned) {
+                CUDA_CHECK(cudaFreeHost(s.host));
+            } else {
+                ::free(s.host);
+            }
+        }
+    }
+
+    // the range [saved_end, end) was never handed out, so the device still has the original data
+    bool save_up_to(size_t end) {
+        if (end <= saved_end) {
+            return true;
+        }
+        const size_t n = end - saved_end;
+        void * host = ggml_cuda_host_malloc(n);
+        const bool pinned = host != nullptr;
+        if (!pinned) {
+            // pageable memory is slower to copy, but it still works
+            host = malloc(n);
+        }
+        if (host == nullptr) {
+            return false;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMemcpyAsync(host, base + saved_end, n, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        saved.push_back({ saved_end, n, host, pinned });
+        saved_end = end;
+        return true;
+    }
+
+    // first fit, returns nullptr if there is no space
+    void * alloc(size_t n) {
+        std::lock_guard<std::mutex> lock(mutex);
+        size_t begin = 0;
+        size_t pos   = 0;
+        for (; pos < live.size(); pos++) {
+            if (live[pos].begin - begin >= n) {
+                break;
+            }
+            begin = GGML_PAD(live[pos].end, alignment);
+        }
+        if (begin > size || size - begin < n || !save_up_to(begin + n)) {
+            return nullptr;
+        }
+        live.insert(live.begin() + pos, { begin, begin + n });
+        used_end = std::max(used_end, begin + n);
+        return base + begin;
+    }
+
+    void free(void * ptr) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const size_t begin = (char *) ptr - base;
+        for (size_t i = 0; i < live.size(); i++) {
+            if (live[i].begin == begin) {
+                live.erase(live.begin() + i);
+                return;
+            }
+        }
+        GGML_ABORT("buffer is not from this lender");
+    }
+
+    void restore() {
+        std::lock_guard<std::mutex> lock(mutex);
+        // a live range would be overwritten here, or would damage the weights later
+        GGML_ASSERT(live.empty());
+        ggml_cuda_set_device(device);
+        for (const auto & s : saved) {
+            if (s.offset < used_end) {
+                CUDA_CHECK(cudaMemcpyAsync(base + s.offset, s.host, std::min(s.size, used_end - s.offset), cudaMemcpyHostToDevice, cudaStreamPerThread));
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+
+        static const bool verify = ggml_cuda_env_flag("GGML_CUDA_LEND_VERIFY");
+        if (verify) {
+            verify_restored();
+        }
+        used_end = 0;
+    }
+
+    void verify_restored() {
+        std::vector<char> tmp;
+        size_t n_bad = 0;
+        for (const auto & s : saved) {
+            tmp.resize(s.size);
+            CUDA_CHECK(cudaMemcpyAsync(tmp.data(), base + s.offset, s.size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            if (memcmp(tmp.data(), s.host, s.size) != 0) {
+                n_bad++;
+            }
+        }
+        GGML_LOG_WARN("%s: used %.2f MiB, saved %.2f MiB in %zu parts, %zu parts differ\n", __func__,
+                used_end / 1024.0 / 1024.0, saved_end / 1024.0 / 1024.0, saved.size(), n_bad);
+    }
+};
+
+// set between lend_begin and lend_end, only the allocations of this thread use the lender
+static thread_local ggml_cuda_lender * ggml_cuda_active_lender = nullptr;
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+
+    std::unique_ptr<ggml_cuda_lender> lender;                  // set if this buffer has lent its memory before
+    ggml_cuda_lender *                borrowed_from = nullptr; // set if dev_ptr belongs to a lender
 
 #ifdef GGML_USE_HIP
     // hipMemcpyAsync() from pageable memory keeps the source range mapped for DMA.
@@ -1138,6 +1277,10 @@ struct ggml_backend_cuda_buffer_context {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
         }
 #endif // GGML_USE_HIP
+        if (borrowed_from != nullptr) {
+            borrowed_from->free(dev_ptr);
+            return;
+        }
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1408,6 +1551,16 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_cuda_set_device(buft_ctx->device);
 
     void * dev_ptr;
+    if (ggml_cuda_active_lender != nullptr && ggml_cuda_active_lender->device == buft_ctx->device) {
+        dev_ptr = ggml_cuda_active_lender->alloc(size);
+        if (dev_ptr != nullptr) {
+            auto * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+            ctx->borrowed_from = ggml_cuda_active_lender;
+            return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+        }
+        GGML_LOG_WARN("%s: cannot borrow %.2f MiB, using free memory\n", __func__, size / 1024.0 / 1024.0);
+    }
+
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
@@ -1419,6 +1572,35 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+// until lend_end, the CUDA buffers that this thread allocates use the memory of the given buffer
+// nothing may read or write the given buffer in this time, and the new buffers must be freed before lend_end
+static bool ggml_backend_cuda_buffer_lend_begin(ggml_backend_buffer_t buffer) {
+    if (ggml_cuda_active_lender != nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ctx->borrowed_from != nullptr) {
+        return false;
+    }
+    if (!ctx->lender) {
+        ctx->lender = std::make_unique<ggml_cuda_lender>(ctx->device, ctx->dev_ptr, buffer->size);
+    }
+    // wait for the work of all streams that may still read the buffer
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ggml_cuda_active_lender = ctx->lender.get();
+    return true;
+}
+
+static void ggml_backend_cuda_buffer_lend_end(ggml_backend_buffer_t buffer) {
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    GGML_ASSERT(ctx->lender && ggml_cuda_active_lender == ctx->lender.get());
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ggml_cuda_active_lender = nullptr;
+    ctx->lender->restore();
 }
 
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -2301,6 +2483,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_SLEEP:
             ggml_cuda_op_sleep(ctx, dst);
             break;
+        case GGML_OP_DFLASH2_CONV:
+            ggml_cuda_op_dflash2_conv(ctx, dst);
+            break;
+        case GGML_OP_DFLASH2_LATTICE:
+            ggml_cuda_op_dflash2_lattice(ctx, dst);
+            break;
+        case GGML_OP_TREE_MASK:
+            ggml_cuda_op_tree_mask(ctx, dst);
+            break;
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_cuda_lightning_indexer(ctx, dst);
             break;
@@ -2449,12 +2640,53 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+// lab: per-node events
+#include <string>
+#include <unordered_map>
+struct lprof_ev { cudaEvent_t ev; std::string key; std::string phase; };
+static std::vector<cudaEvent_t> lprof_pool;
+static std::vector<lprof_ev>    lprof_pending;
+static void lprof_mark(cudaStream_t stream, const std::string & key) {
+    cudaEvent_t ev;
+    if (lprof_pool.empty()) { CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDefault)); } else { ev = lprof_pool.back(); lprof_pool.pop_back(); }
+    CUDA_CHECK(cudaEventRecord(ev, stream));
+    lprof_pending.push_back({ev, key, ggml_lprof_get_phase()});
+}
+static std::string lprof_key(const ggml_tensor * t, int fused) {
+    std::string n = t->name;
+    size_t p = n.find_last_of('-');
+    if (p != std::string::npos) n = n.substr(0, p);
+    if (n.rfind("node_", 0) == 0) n = "node";
+    std::string k = std::string("op/") + ggml_op_name(t->op);
+    if (t->op == GGML_OP_MUL_MAT) {
+        std::string w = t->src[0]->name; // blk.N.xxx
+        if (w.rfind("blk.", 0) == 0) w = w.substr(w.find('.', 4) + 1);
+        char b[128]; snprintf(b, sizeof(b), "[%s %s %dx%d]", w.c_str(), ggml_type_name(t->src[0]->type), (int) t->src[0]->ne[0], (int) t->src[0]->ne[1]);
+        k += b;
+    } else { k += ":" + n; }
+    if (fused) k += "+f" + std::to_string(fused);
+    return k;
+}
+static void lprof_collect() {
+    std::unordered_map<std::string, std::pair<double,int>> sums;
+    for (size_t i = 1; i < lprof_pending.size(); ++i) {
+        if (lprof_pending[i].key == "begin") continue;
+        float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, lprof_pending[i-1].ev, lprof_pending[i].ev));
+        sums[lprof_pending[i].phase + "\n" + lprof_pending[i].key].first += ms*1000.0;
+        sums[lprof_pending[i].phase + "\n" + lprof_pending[i].key].second++;
+    }
+    for (auto & [k, v] : sums) { size_t p = k.find('\n'); ggml_lprof_add(k.substr(0, p).c_str(), (k.substr(p+1) + " x" + std::to_string(v.second)).c_str(), v.first); }
+    for (auto & e : lprof_pending) lprof_pool.push_back(e.ev);
+    lprof_pending.clear();
+}
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    if (!lprof_pending.empty()) lprof_collect();
 
     GGML_UNUSED(backend);
 }
@@ -2659,6 +2891,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    const bool lprof_nodes = !use_cuda_graph && ggml_lprof_mode() == 3 && ggml_lprof_on();
+    if (lprof_nodes) lprof_mark(cuda_ctx->stream(), "begin");
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -2816,6 +3050,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (lprof_nodes && nodes_to_skip) lprof_mark(cuda_ctx->stream(), lprof_key(node, nodes_to_skip));
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -2854,6 +3089,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (lprof_nodes) lprof_mark(cuda_ctx->stream(), lprof_key(node, 0));
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -2916,6 +3152,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->top_k_rows.free();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -2934,7 +3171,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
+            // the small batches of a generation loop come back, so they are captured at once
+            if ((ggml_loopopt() & 32) && ggml_nrows(cgraph->nodes[0]) <= 64) {
+                graph->warmup_complete     = true;
+                use_cuda_graph             = true;
+                cuda_graph_update_required = properties_changed || graph->instances.empty();
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;
@@ -2962,6 +3204,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (ggml_lprof_mode() == 3) { use_cuda_graph = false; cuda_graph_update_required = false; }
+    ggml_lprof_scope lp_cg(ggml_lprof_get_phase(), !use_cuda_graph ? "5c_cuda_direct" : cuda_graph_update_required ? "5b_cuda_capture" : "5a_cuda_launch");
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3620,6 +3864,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
+                if (a->type == GGML_TYPE_Q4_U) {
+                    return ggml_cuda_u4_supported(op);
+                }
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
@@ -4090,6 +4337,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_SOLVE_TRI:
             return true;
+        case GGML_OP_DFLASH2_CONV:
+        case GGML_OP_TREE_MASK:
+            return true;
+        case GGML_OP_DFLASH2_LATTICE:
+            return ggml_cuda_op_dflash2_lattice_supported(op);
         case GGML_OP_LIGHTNING_INDEXER:
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
@@ -4274,6 +4526,45 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_top_k_async") == 0) {
+        return (void *)ggml_backend_cuda_top_k_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_top_k_get_row") == 0) {
+        return (void *)ggml_backend_cuda_top_k_get_row;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_create") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_create;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_destroy") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_destroy;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_page_tags") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_page_tags;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_reset") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_reset;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_capture_kv") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_capture_kv;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_tap_q") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_tap_q;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_prepare_q_tap") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_prepare_q_tap;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_clear_q_tap") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_clear_q_tap;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_commit_q") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_commit_q;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_score") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_score;
+    }
+    if (strcmp(name, "ggml_backend_cuda_hidraft_stage") == 0) {
+        return (void *)ggml_backend_cuda_hidraft_stage;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
@@ -4288,6 +4579,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_comm_init_rank;
     }
 #endif // GGML_USE_NCCL
+    if (strcmp(name, "ggml_backend_buffer_lend_begin") == 0) {
+        return (void *)ggml_backend_cuda_buffer_lend_begin;
+    }
+    if (strcmp(name, "ggml_backend_buffer_lend_end") == 0) {
+        return (void *)ggml_backend_cuda_buffer_lend_end;
+    }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
     }

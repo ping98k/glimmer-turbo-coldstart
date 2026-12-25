@@ -3,6 +3,37 @@
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "ggml-hidraft.h"
+
+namespace {
+
+class llm_graph_input_dflash_hidraft : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_dflash_hidraft(int64_t n_tokens) : n_tokens(n_tokens) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        const int64_t n = ubatch->n_tokens;
+        GGML_ASSERT(n == pos->ne[0] && n == slots->ne[0]);
+        std::vector<int32_t> p(n);
+        std::vector<int64_t> s(n);
+        for (int64_t i = 0; i < n; ++i) {
+            p[i] = GGML_HIDRAFT_CONTEXT_TOKENS + (int32_t) i;
+            s[i] = GGML_HIDRAFT_CONTEXT_TOKENS + i;
+        }
+        ggml_backend_tensor_set(pos, p.data(), 0, p.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(slots, s.data(), 0, s.size() * sizeof(int64_t));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.ubatch.n_tokens == (uint32_t) n_tokens && pos != nullptr && slots != nullptr;
+    }
+
+    int64_t n_tokens = 0;
+    ggml_tensor * pos   = nullptr; // I32 [n_tokens] synthetic block positions 1984..1999
+    ggml_tensor * slots = nullptr; // I64 [n_tokens] logical K/V tail slot indices
+};
+
+} // namespace
 
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
@@ -348,7 +379,22 @@ llama_model_dflash::graph_base::graph_base(const llm_graph_params & params) : ll
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
-    inp_pos = build_inp_pos();
+    const bool is_inject = ubatch.embd != nullptr || ubatch.embd_row != nullptr;
+    hidraft_active_decode = hidraft_decode && !is_inject && hidraft_kv != nullptr;
+    if (hidraft_active_decode) {
+        auto inp = std::make_unique<llm_graph_input_dflash_hidraft>(n_tokens);
+        inp->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->pos);
+        ggml_set_name(inp->pos, "hidraft_pos");
+        inp->slots = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+        ggml_set_input(inp->slots);
+        ggml_set_name(inp->slots, "hidraft_slots");
+        hidraft_slots = inp->slots;
+        inp_pos = inp->pos;
+        res->add_input(std::move(inp));
+    } else {
+        inp_pos = build_inp_pos();
+    }
 
     // optional iSWA: pick the matching attention input
     use_iswa = hparams.swa_type != LLAMA_SWA_TYPE_NONE;
@@ -441,6 +487,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
+        if (hidraft_capture) {
+            if (res->t_hidraft_k.size() < (size_t) n_layer) {
+                res->t_hidraft_k.resize(n_layer, nullptr);
+                res->t_hidraft_v.resize(n_layer, nullptr);
+            }
+            res->t_hidraft_k[il] = Kcur;
+            res->t_hidraft_v[il] = Vcur;
+        }
         Kcur = build_rope(Kcur, inp_pos, il);
         cb(Kcur, "Kcur_injected", il);
         cb(Vcur, "Vcur_injected", il);
@@ -491,6 +545,14 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
         ggml_tensor * Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wv_ctx, cur), n_embd_head, n_head_kv, n_tokens);
 
         Kcur = build_norm(Kcur, layer.dflash_attn_k_ctx_norm, NULL, LLM_NORM_RMS, il);
+        if (hidraft_capture) {
+            if (res->t_hidraft_k.size() < (size_t) n_layer) {
+                res->t_hidraft_k.resize(n_layer, nullptr);
+                res->t_hidraft_v.resize(n_layer, nullptr);
+            }
+            res->t_hidraft_k[il] = Kcur;
+            res->t_hidraft_v[il] = Vcur;
+        }
         Kcur = build_rope(Kcur, inp_pos, il);
         cb(Kcur, "Kcur_injected", il);
         cb(Vcur, "Vcur_injected", il);
@@ -511,10 +573,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
     return inp_tokens;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
+ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_embd) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
-    ggml_tensor * inpL = model.dspark_mask_embd
+    ggml_tensor * inpL = inp_embd ? inp_embd : model.dspark_mask_embd
         ? build_dspark_inp_block(*this, model, inp_tokens)
         : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
     if (model.tok_norm && !model.dspark_mask_embd) {
@@ -575,9 +637,67 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         // cache-aware, non-causal attention
         ggml_tensor * wo   = layer.wqkv_gate ? nullptr : layer.wo;
         ggml_tensor * wo_b = layer.wqkv_gate ? nullptr : layer.wo_b;
-        ggml_tensor * cur = use_iswa
-            ? build_attn(inp_attn_iswa, wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
-            : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+        ggml_tensor * cur = nullptr;
+        if (hidraft_active_decode && hidraft_kv != nullptr && hidraft_slots != nullptr &&
+                hidraft_mask != nullptr && n_tokens <= GGML_HIDRAFT_BLOCK_SIZE) {
+            // write this layer's raw block K/V (post-RoPE) into the logical tail slots
+            const int64_t tok_elems = (int64_t) n_head_kv * n_embd_head; // 8 * 128 for DFlash2
+            GGML_ASSERT(tok_elems == 1024);
+            ggml_tensor * k_cont = ggml_is_contiguous(Kcur) ? Kcur : ggml_cont(ctx0, Kcur);
+            ggml_tensor * v_cont = ggml_is_contiguous(Vcur) ? Vcur : ggml_cont(ctx0, Vcur);
+            ggml_tensor * krows = ggml_reshape_2d(ctx0, k_cont, tok_elems, n_tokens);
+            ggml_tensor * vrows = ggml_reshape_2d(ctx0, v_cont, tok_elems, n_tokens);
+            const size_t kv_nb1 = GGML_HIDRAFT_TOKEN_BYTES;
+            ggml_tensor * kdst = ggml_view_2d(ctx0, hidraft_kv, tok_elems, GGML_HIDRAFT_B_PAD, kv_nb1,
+                    (size_t) il * GGML_HIDRAFT_TOKEN_LAYER_BYTES);
+            ggml_tensor * vdst = ggml_view_2d(ctx0, hidraft_kv, tok_elems, GGML_HIDRAFT_B_PAD, kv_nb1,
+                    (size_t) il * GGML_HIDRAFT_TOKEN_LAYER_BYTES + 8 * 128 * 2);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kdst, krows, hidraft_slots));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, vdst, vrows, hidraft_slots));
+
+            ggml_tensor * k_view = ggml_view_3d(ctx0, hidraft_kv, n_embd_head, n_head_kv, GGML_HIDRAFT_B_PAD,
+                    128 * 2, kv_nb1, (size_t) il * GGML_HIDRAFT_TOKEN_LAYER_BYTES);
+            ggml_tensor * v_view = ggml_view_3d(ctx0, hidraft_kv, n_embd_head, n_head_kv, GGML_HIDRAFT_B_PAD,
+                    128 * 2, kv_nb1, (size_t) il * GGML_HIDRAFT_TOKEN_LAYER_BYTES + 8 * 128 * 2);
+            ggml_tensor * mask_view = ggml_view_2d(ctx0, hidraft_mask, GGML_HIDRAFT_B_PAD, n_tokens, hidraft_mask->nb[1], 0);
+
+            auto rot_at = [&](const std::vector<ggml_tensor *> & vec) -> ggml_tensor * {
+                return il < (int) vec.size() ? vec[il] : nullptr;
+            };
+            ggml_tensor * k_rot = use_iswa
+                ? (inp_attn_iswa ? rot_at(inp_attn_iswa->self_k_rot) : nullptr)
+                : (inp_attn      ? rot_at(inp_attn->self_k_rot)      : nullptr);
+            ggml_tensor * v_rot = use_iswa
+                ? (inp_attn_iswa ? rot_at(inp_attn_iswa->self_v_rot) : nullptr)
+                : (inp_attn      ? rot_at(inp_attn->self_v_rot)      : nullptr);
+
+            ggml_tensor * q_attn = Qcur;
+            ggml_tensor * k_attn = k_view;
+            ggml_tensor * v_attn = v_view;
+            if (k_rot) {
+                q_attn = llama_mul_mat_hadamard(ctx0, q_attn, k_rot);
+                k_attn = llama_mul_mat_hadamard(ctx0, k_attn, k_rot);
+            }
+            if (v_rot) {
+                v_attn = llama_mul_mat_hadamard(ctx0, v_attn, v_rot);
+            }
+            cur = build_attn_mha(q_attn, k_attn, v_attn, mask_view, nullptr, nullptr, nullptr,
+                    layer.attn_sinks, nullptr, 0, kq_scale, il);
+            cb(cur, "kqv_out", il);
+            if (v_rot) {
+                cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+            }
+            if (wo) {
+                cur = build_lora_mm(wo, cur);
+            }
+            if (wo_b) {
+                cur = ggml_add(ctx0, cur, wo_b);
+            }
+        } else {
+            cur = use_iswa
+                ? build_attn(inp_attn_iswa, wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
+                : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+        }
         if (layer.wqkv_gate) {
             ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, noise_norm));
             cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
@@ -595,8 +715,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "attn_out_scaled", il);
         }
 
+        // without a post norm the output convolution also adds the residual
+        const bool attn_res = attn_dynamic && !layer.attn_post_norm;
         if (attn_dynamic) {
-            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1);
+            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1, attn_res ? inpL : nullptr);
             cb(cur, "attn_conv_out", il);
         }
 
@@ -605,7 +727,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "attn_post_norm", il);
         }
 
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
+        ggml_tensor * ffn_inp = attn_res ? cur : ggml_add(ctx0, cur, inpL);
         cb(ffn_inp, "ffn_inp", il);
 
         cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
@@ -626,8 +748,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
                 hparams.llm_ffn_op, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
+        const bool ffn_res = ffn_dynamic && !layer.ffn_post_norm;
         if (ffn_dynamic) {
-            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1);
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1, ffn_res ? ffn_inp : nullptr);
             cb(cur, "ffn_conv_out", il);
         }
 
@@ -636,7 +759,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "ffn_post_norm", il);
         }
 
-        cur = ggml_add(ctx0, cur, ffn_inp);
+        if (!ffn_res) {
+            cur = ggml_add(ctx0, cur, ffn_inp);
+        }
         if (layer.out_scale) {
             cur = ggml_mul(ctx0, cur, layer.out_scale);
         }

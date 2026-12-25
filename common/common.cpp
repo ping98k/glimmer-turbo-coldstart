@@ -15,10 +15,13 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
+#include <limits>
 #include <cstdarg>
 #include <cstring>
 #include <ctime>
@@ -26,6 +29,8 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
+#include <unordered_map>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -2114,29 +2119,44 @@ static void common_context_seq_add(llama_context * ctx, llama_seq_id seq_id, lla
     llama_memory_seq_add(mem, seq_id, p0, p1, delta);
 }
 
-void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft) {
-    this->ctx_tgt = ctx_tgt;
-    this->ctx_dft = ctx_dft;
+void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft, int32_t n_seq_dft_max) {
+    this->ctx_tgt       = ctx_tgt;
+    this->ctx_dft       = ctx_dft;
+    this->n_seq_dft_max = n_seq_dft_max;
+}
+
+bool common_memory::draft_seq_valid(llama_seq_id seq_id) const {
+    return n_seq_dft_max < 0 || seq_id < n_seq_dft_max;
 }
 
 void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     common_context_seq_rm(ctx_tgt, seq_id, p0, p1);
-    if (ctx_dft) {
+    if (ctx_dft && draft_seq_valid(seq_id)) {
         common_context_seq_rm(ctx_dft, seq_id, p0, p1);
     }
 }
 
 void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const {
     common_context_seq_cp(ctx_tgt, seq_id_src, seq_id_dst, p0, p1);
-    if (ctx_dft) {
+    if (ctx_dft && draft_seq_valid(seq_id_src) && draft_seq_valid(seq_id_dst)) {
         common_context_seq_cp(ctx_dft, seq_id_src, seq_id_dst, p0, p1);
     }
 }
 
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
-    if (ctx_dft) {
+    if (ctx_dft && draft_seq_valid(seq_id)) {
         common_context_seq_add(ctx_dft, seq_id, p0, p1, delta);
+    }
+}
+
+void common_memory::seq_keep_batch(llama_seq_id seq_id, const std::vector<int32_t> & idxs) const {
+    if (!llama_memory_seq_keep_batch(llama_get_memory(ctx_tgt), seq_id, idxs.data(), (int32_t) idxs.size())) {
+        GGML_ABORT("%s: failed to commit a draft tree of sequence %d\n", __func__, seq_id);
+    }
+    if (ctx_dft && draft_seq_valid(seq_id) &&
+            !llama_memory_seq_keep_batch(llama_get_memory(ctx_dft), seq_id, idxs.data(), (int32_t) idxs.size())) {
+        GGML_ABORT("%s: failed to commit a draft tree of sequence %d\n", __func__, seq_id);
     }
 }
 
@@ -2239,6 +2259,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
+    cparams.type_k_swa = params.cache_type_k_swa;
+    cparams.type_v_swa = params.cache_type_v_swa;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
@@ -2809,6 +2831,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
         }
+        if (t.tree_parent >= 0 && !(t.tree_parent >= off && llama_batch_ext_set_tree_parent(res, idx, t.tree_parent - off))) {
+            GGML_ABORT("%s: failed to set the tree parent of the entry at index %d\n", __func__, i);
+        }
     }
 
     return res;
@@ -2886,6 +2911,144 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+//
+// common_state_data pinned allocation
+//
+
+// ggml_backend_buft_alloc_buffer() returns a buffer object, not a bare
+// pointer, so every allocation is remembered here until deallocate().
+// Pinned allocations hold the buffer (and count against the budget);
+// pageable fallbacks hold no buffer and are freed with ::operator delete.
+namespace {
+
+struct common_pinned_alloc_record {
+    ggml_backend_buffer_t buffer = nullptr;
+    size_t                bytes  = 0;
+    bool                  pinned = false;
+};
+
+std::mutex                               g_pinned_alloc_mutex;
+std::unordered_map<void *, common_pinned_alloc_record> g_pinned_allocs;
+std::atomic<ggml_backend_buffer_type_t>  g_pinned_buft{nullptr};
+std::atomic<size_t>                      g_pinned_used{0};
+std::atomic<size_t>                      g_pinned_budget_override{std::numeric_limits<size_t>::max()};
+
+// Reserve `bytes` against the budget without overshooting it. The CAS
+// loop makes the check-and-add atomic, so concurrent allocations can
+// never push the pinned total past the budget.
+bool common_pinned_try_reserve(size_t bytes) {
+    const size_t budget = common_pinned_cache_budget_bytes();
+    size_t used = g_pinned_used.load(std::memory_order_relaxed);
+    while (used + bytes <= budget && used + bytes >= used) {
+        if (g_pinned_used.compare_exchange_weak(used, used + bytes, std::memory_order_acq_rel)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void common_pinned_release(size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    size_t used = g_pinned_used.load(std::memory_order_relaxed);
+    while (used > 0) {
+        const size_t next = used >= bytes ? used - bytes : 0;
+        if (g_pinned_used.compare_exchange_weak(used, next, std::memory_order_acq_rel)) {
+            return;
+        }
+    }
+}
+
+} // namespace
+
+void common_state_data_set_buft(ggml_backend_buffer_type_t buft) {
+    g_pinned_buft.store(buft, std::memory_order_release);
+}
+
+ggml_backend_buffer_type_t common_state_data_get_buft() {
+    return g_pinned_buft.load(std::memory_order_acquire);
+}
+
+size_t common_pinned_cache_budget_bytes() {
+    const size_t override_bytes = g_pinned_budget_override.load(std::memory_order_relaxed);
+    if (override_bytes != std::numeric_limits<size_t>::max()) {
+        return override_bytes;
+    }
+
+    // 4096 MiB by default: safe on a 31.1 GiB host, and still a large
+    // prompt cache. A non-positive value disables pinned allocation.
+    const int mib = std::getenv("GLIMMER_PINNED_CACHE_MB") != nullptr
+        ? std::atoi(std::getenv("GLIMMER_PINNED_CACHE_MB")) : 4096;
+    return mib <= 0 ? size_t{0} : static_cast<size_t>(mib) * 1024ull * 1024ull;
+}
+
+void common_pinned_cache_set_budget_bytes(size_t bytes) {
+    g_pinned_budget_override.store(bytes, std::memory_order_relaxed);
+}
+
+size_t common_pinned_cache_used_bytes() {
+    return g_pinned_used.load(std::memory_order_relaxed);
+}
+
+void * common_pinned_allocate(size_t bytes) {
+    ggml_backend_buffer_type_t buft = common_state_data_get_buft();
+    if (buft != nullptr && bytes > 0 && common_pinned_try_reserve(bytes)) {
+        ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, bytes);
+        void * base = buffer != nullptr ? ggml_backend_buffer_get_base(buffer) : nullptr;
+        if (base != nullptr) {
+            std::lock_guard<std::mutex> lock(g_pinned_alloc_mutex);
+            g_pinned_allocs[base] = { buffer, bytes, true };
+            return base;
+        }
+        if (buffer != nullptr) {
+            ggml_backend_buffer_free(buffer);
+        }
+        common_pinned_release(bytes);
+    }
+
+    // No host buffer type, budget exhausted, or the pinned allocation
+    // failed: fall back to the standard pageable heap.
+    void * p = ::operator new(bytes);
+    std::lock_guard<std::mutex> lock(g_pinned_alloc_mutex);
+    g_pinned_allocs[p] = { nullptr, bytes, false };
+    return p;
+}
+
+void common_pinned_deallocate(void * p, size_t /* bytes */) {
+    if (p == nullptr) {
+        return;
+    }
+
+    common_pinned_alloc_record record;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_pinned_alloc_mutex);
+        auto it = g_pinned_allocs.find(p);
+        if (it != g_pinned_allocs.end()) {
+            record = it->second;
+            g_pinned_allocs.erase(it);
+            found = true;
+        }
+    }
+
+    if (!found) {
+        // Unknown to the registry (should not happen for allocations made
+        // through common_pinned_allocate): assume a pageable allocation.
+        ::operator delete(p);
+        return;
+    }
+
+    if (record.pinned) {
+        common_pinned_release(record.bytes);
+        if (record.buffer != nullptr) {
+            ggml_backend_buffer_free(record.buffer);
+        }
+    } else {
+        ::operator delete(p);
+    }
 }
 
 size_t common_prompt_checkpoint::size() const {

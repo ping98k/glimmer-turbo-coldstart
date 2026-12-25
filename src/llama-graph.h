@@ -147,7 +147,11 @@ public:
     ggml_tensor * mixed_slots  = nullptr; // I64 [n_tok_rows], mixed path: batch index of the token rows
     ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch], mixed path: embd rows, token rows are overwritten
     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
+    ggml_tensor * tok_rows     = nullptr; // [n_embd, n_batch], draft trees: the stored rows of the token embeddings, expanded on the device
+    ggml_tensor * tok_idxs     = nullptr; // I32 [n_batch], 0, 1, ..
     ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
+
+    const ggml_tensor * tok_embd = nullptr; // source of tok_rows
 
     float scale_tok = 1.0f;
 
@@ -394,10 +398,16 @@ public:
 struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
+    ggml_tensor * tree = nullptr; // I32, input of ggml_tree_mask if raw is expanded on the device
+    ggml_tensor * kv_pos = nullptr; // I32 [n_kv] packed (seq_id << 23) | pos, or [n_kv, 2] cascade: row 0 unpacked pos, row 1 active-sequence bitmask
+    ggml_tensor * q_pos  = nullptr; // I32 [n_tokens], query position
     uint32_t      n_kv = 0;
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // this input was built by a graph that allows the compact mask
+    bool compact_allowed = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -908,6 +918,11 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    bool          hidraft       = false;   // DFlash draft decode over the HiDraft logical buffer
+    bool          hidraft_capture = false; // DFlash injection captures unrotated K/V
+    int32_t       hidraft_score_layer = -1; // target layer whose post-RoPE Q is tapped
+    ggml_tensor * hidraft_kv    = nullptr; // persistent logical K/V buffer [B_pad]
+    ggml_tensor * hidraft_mask  = nullptr; // persistent F16 attention mask [B_pad, 16]
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1006,6 +1021,11 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            hidraft           == other.hidraft           &&
+            hidraft_capture   == other.hidraft_capture   &&
+            hidraft_score_layer == other.hidraft_score_layer &&
+            hidraft_kv        == other.hidraft_kv        &&
+            hidraft_mask      == other.hidraft_mask      &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1074,6 +1094,10 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    std::vector<ggml_tensor *> t_hidraft_k; // DFlash injection raw K before RoPE/Hadamard
+    std::vector<ggml_tensor *> t_hidraft_v; // DFlash injection raw V before Hadamard
+    ggml_tensor * t_hidraft_q = nullptr;    // target score layer post-RoPE Q
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1187,6 +1211,11 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    bool          hidraft_decode;
+    bool          hidraft_capture;
+    int32_t       hidraft_score_layer;
+    ggml_tensor * hidraft_kv;
+    ggml_tensor * hidraft_mask;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1390,7 +1419,10 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * kv_pos = nullptr,
+            ggml_tensor * q_pos = nullptr,
+                int32_t n_swa = 0) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

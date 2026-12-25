@@ -37,6 +37,12 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
+// true when KV cells may be shared between slots without kv_rows: either the
+// context uses kv_rows, or the cascade mask-free path (GLIMMER_CASCADE_ATTN
+// and GLIMMER_MASK_FREE enabled) can attend shared cells on a unified cache
+// for the glimmer/dflash architectures with at most 32 sequences
+LLAMA_API bool llama_supports_kv_cell_sharing(const struct llama_context * ctx);
+
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
@@ -52,6 +58,19 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 
 struct quantize_state_impl;
+
+// Lossless HiDraft draft-side host page store and logical GPU staging (arXiv:2612.14420).
+struct llama_hidraft;
+LLAMA_API struct llama_hidraft * llama_hidraft_init(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
+LLAMA_API void llama_hidraft_free(struct llama_hidraft * h);
+LLAMA_API void llama_hidraft_reset(struct llama_hidraft * h);
+LLAMA_API void llama_hidraft_begin(struct llama_hidraft * h, int32_t seq_id, int64_t prompt_tokens);
+LLAMA_API void llama_hidraft_accept(struct llama_hidraft * h, int32_t seq_id, int32_t n_accepted);
+LLAMA_API void llama_hidraft_note_capture(struct llama_hidraft * h, int32_t seq_id, int64_t min_pos, int64_t max_pos);
+LLAMA_API bool llama_hidraft_can_prepare(const struct llama_hidraft * h, int32_t seq_id, int64_t pos0);
+LLAMA_API bool llama_hidraft_prepare(struct llama_hidraft * h, int32_t seq_id, int64_t pos0, int32_t block_tokens, bool causal_block);
+LLAMA_API void llama_hidraft_set_decode(struct llama_hidraft * h, bool active);
+LLAMA_API int32_t llama_hidraft_planned_pages(const struct llama_hidraft * h, int32_t * out_pages, int32_t max_pages);
 
 LLAMA_API quantize_state_impl * llama_quant_init(
         const llama_model * model,
@@ -203,6 +222,15 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
+// draft tree: entry idx attends, among the entries of this batch, only to itself and its chain of parents
+// parent is a lower batch index of the same sequence, one position below; entries without a parent are roots
+// entries have to be in breadth-first order (non-decreasing positions) and fit in one ubatch, causal KV cache contexts only
+LLAMA_API bool llama_batch_ext_set_tree_parent(struct llama_batch_ext * batch, int32_t idx, int32_t parent);
+
+// of the last decoded ubatch keep only the entries with the given batch indices in seq_id and free the cells of the others
+// returns false if the memory does not support it
+LLAMA_API bool llama_memory_seq_keep_batch(llama_memory_t mem, llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs);
+
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
@@ -227,6 +255,16 @@ LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * mode
 // can be more than one, e.g. tied embeddings loaded in 2 buffers
 // It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
 LLAMA_API std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name);
+
+// The largest logits of output i, in the order (logit descending, id ascending), computed on the device for small batches.
+// nullptr if they were not computed. llama_get_logits_ith still returns the whole row, it is copied from the device when asked for.
+struct llama_top_k_row {
+    int32_t n; // -1: not available for this row
+    int32_t id   [128];
+    float   logit[128];
+};
+
+LLAMA_API const llama_top_k_row * llama_get_top_k_ith(struct llama_context * ctx, int32_t i);
 
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);

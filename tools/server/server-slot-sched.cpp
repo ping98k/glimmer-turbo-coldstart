@@ -29,7 +29,8 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // a state whose SWA cache still holds position 0 holds the whole prefix
+    if (pos_min < pos_min_thold || (n_swa > 0 && pos_min == 0)) {
         return res;
     }
 
@@ -811,6 +812,8 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+    // the caller passes ctx_dft only if the slot can draft: target and draft states restore atomically
+    const bool slot_can_draft = ctx_dft != nullptr;
     int lcp_best = 0;
     float f_keep_best = -1.0f;
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
@@ -833,10 +836,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const int64_t t_start = ggml_time_us();
 
         const bool has_draft_state = !it_best->data.drft.empty();
-        if (has_draft_state != (ctx_dft != nullptr)) {
+        if (has_draft_state != slot_can_draft) {
             SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
             states.erase(it_best);
-            return true;
+            return false;
+        }
+
+        if (slot_can_draft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
         }
 
         {
@@ -860,6 +867,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 if (n != size) {
                     SRV_WRN("failed to restore state with size %zu\n", size);
 
+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+                    states.erase(it_best);
                     return false;
                 }
             }
@@ -930,6 +939,11 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
     std::stable_sort(free_slots.begin(), free_slots.end(), [](const server_slot_info * a, const server_slot_info * b) {
         if ((a->prompt->n_tokens() == 0) != (b->prompt->n_tokens() == 0)) {
             return a->prompt->n_tokens() == 0;
+        }
+        // empty slots that can draft first, so a draft-capable slot is
+        // not handed out as a non-drafting slot when one is free
+        if (a->prompt->n_tokens() == 0 && a->can_draft != b->can_draft) {
+            return a->can_draft;
         }
         return a->t_last_used < b->t_last_used;
     });

@@ -230,6 +230,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+llama_build(test-tree.cpp)
+llama_build(test-tree-sampling.cpp)
+llama_build(test-tree-real.cpp)
+llama_build(test-smallops.cpp)
+if (GGML_CUDA)
+    # Q4_U -> WHT-256 INT8 cuBLAS prefill microbench: built, run manually
+    # (slow: exact Glimmer shapes), not added as a ctest like test-smallops.
+    llama_build(test-q4u-w8a8.cpp)
+endif()
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")

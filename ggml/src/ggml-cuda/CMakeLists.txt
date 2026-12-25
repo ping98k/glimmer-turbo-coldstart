@@ -116,6 +116,9 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    # Lossless HiDraft host page store / middle-layer scorer / logical staging
+    list(REMOVE_ITEM GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/hidraft.cu")
+    list(APPEND     GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/hidraft.cu")
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")

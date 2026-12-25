@@ -2,6 +2,8 @@
 
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
+#include "../tools/server/server-context.h"
+#include "common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
@@ -1879,6 +1881,111 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+//
+// get_prompt_batch_limit (--prefill-batch-size)
+//
+
+static void test_get_prompt_batch_limit(testing & t) {
+    // (n_batch, n_decode_tokens, n_decoding, n_batch_prefill); env
+    // GLIMMER_PREFILL_CAP_SOLO is unset here, so solo batches are uncapped.
+    t.assert_equal("solo, no decode tokens",    2048, get_prompt_batch_limit(2048, 0, 0, 512));
+    t.assert_equal("solo uncapped",             2048, get_prompt_batch_limit(2048, 0, 0, 512));
+    t.assert_equal("no decode, no limit",       2048, get_prompt_batch_limit(2048, 0, 0, 0));
+    t.assert_equal("mixed, no limit",           2048, get_prompt_batch_limit(2048, 10, 1, 0));
+    t.assert_equal("negative decode",           2048, get_prompt_batch_limit(2048, -1, 1, 512));
+    t.assert_equal("mixed decode + prefill",     522, get_prompt_batch_limit(2048, 10, 1, 512));
+    t.assert_equal("capped by n_batch",         2048, get_prompt_batch_limit(2048, 2000, 1, 512));
+    t.assert_equal("prefill > n_batch",          512, get_prompt_batch_limit(512, 10, 1, 512));
+    t.assert_equal("prefill huge",              2048, get_prompt_batch_limit(2048, 10, 1, 3000));
+}
+
+//
+// common_pinned_allocator (common_state_data)
+//
+
+static void test_common_pinned_allocator(testing & t) {
+    const size_t baseline_used = common_pinned_cache_used_bytes();
+
+    // no host buffer type: pageable fallback, nothing counted as pinned
+    common_state_data_set_buft(nullptr);
+    common_pinned_cache_set_budget_bytes(0);
+    {
+        common_state_data data;
+        data.assign(128, 0xabu);
+        t.assert_equal("pageable roundtrip", (size_t) 128, data.size());
+        t.assert_true("pageable contents", data.front() == 0xabu && data.back() == 0xabu);
+        t.assert_equal("no pinned use without buft", baseline_used, common_pinned_cache_used_bytes());
+    }
+
+    // with a host buffer type, the budget is strict: the allocation that
+    // would exceed it falls back to the pageable heap and does not grow
+    // the pinned counter, freeing restores it. A GPU device provides the
+    // pinned host buffer type; a CPU device has none, so use its regular
+    // buffer type there (as server-context.cpp does).
+    ggml_backend_dev_t dev_cache = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_buffer_type_t buft = dev_cache != nullptr ?
+            ggml_backend_dev_host_buffer_type(dev_cache) : nullptr;
+    if (buft == nullptr) {
+        dev_cache = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (dev_cache != nullptr) {
+            buft = ggml_backend_dev_buffer_type(dev_cache);
+        }
+    }
+    if (buft != nullptr) {
+        common_state_data_set_buft(buft);
+        common_pinned_cache_set_budget_bytes(1024);
+        void * first = common_pinned_allocate(600);
+        t.assert_true("pinned allocate", first != nullptr);
+        t.assert_equal("pinned use within budget", baseline_used + 600, common_pinned_cache_used_bytes());
+        void * second = common_pinned_allocate(600);
+        t.assert_true("overflow allocate still succeeds", second != nullptr);
+        t.assert_equal("overflow does not grow pinned use", baseline_used + 600, common_pinned_cache_used_bytes());
+        common_pinned_deallocate(first, 600);
+        t.assert_equal("pinned use after free", baseline_used, common_pinned_cache_used_bytes());
+        common_pinned_deallocate(second, 600);
+        t.assert_equal("pageable free leaves pinned use alone", baseline_used, common_pinned_cache_used_bytes());
+    }
+
+    // common_state_data goes through the same allocator
+    {
+        common_state_data data;
+        data.assign(64, 0x5au);
+        t.assert_true("common_state_data contents", data.front() == 0x5au && data.back() == 0x5au);
+        data.clear();
+    }
+    t.assert_equal("used restored", baseline_used, common_pinned_cache_used_bytes());
+
+    common_state_data_set_buft(nullptr);
+    common_pinned_cache_set_budget_bytes(SIZE_MAX);
+}
+
+//
+// server_slot_sched: empty can_draft slots ahead of empty non-draft slots
+//
+
+static void test_server_slot_sched_can_draft(testing & t) {
+    server_prompt prompt0;
+    server_prompt prompt1;
+    server_slot_sched sched;
+
+    std::vector<server_slot_info> slots(2);
+    for (int i = 0; i < 2; i++) {
+        slots[i].id = i;
+        slots[i].prompt = i == 0 ? &prompt0 : &prompt1;
+        slots[i].is_processing = false;
+        slots[i].t_last_used = i == 0 ? 10 : 20;
+    }
+    slots[0].can_draft = false;
+    slots[1].can_draft = true;
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+
+    t.assert_equal("draft-capable empty slot wins over older one", 1, sched.select(slots, task, {}, nullptr).id_slot);
+
+    slots[1].can_draft = false;
+    t.assert_equal("without can_draft, least recently used wins", 0, sched.select(slots, task, {}, nullptr).id_slot);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1922,6 +2029,9 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("get_prompt_batch_limit",          test_get_prompt_batch_limit);
+    t.test("common_pinned_allocator",         test_common_pinned_allocator);
+    t.test("server_slot_sched_can_draft",     test_server_slot_sched_can_draft);
 
     return t.summary();
 }

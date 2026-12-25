@@ -606,6 +606,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* vram_swap */ false,
     };
     return params;
 }
@@ -824,6 +825,18 @@ struct mtmd_context {
     // held by every public function that runs a graph, the internals never lock
     std::mutex compute_mutex;
 
+    // vram_swap: the weights live in a host buffer and are swapped into VRAM
+    // around each encode; vram_swap_active is false after a CPU fallback
+    bool vram_swap = false;
+    bool vram_swap_active = false;
+    bool cpu_fallback = false;
+    // vram_swap: the device whose text model weights lend their memory to
+    // the encode, nullptr if the encode must use free memory
+    ggml_backend_dev_t lend_dev = nullptr;
+    mtmd_subctx_params subctx_params { MTMD_FLASH_ATTN_TYPE_AUTO, true };
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
+
     std::unique_ptr<mtmd_subcontext> ctx_v; // vision
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
     std::vector<float> out_embd; // image embedding vector
@@ -941,6 +954,7 @@ struct mtmd_context {
         model_params.no_alloc                    = no_alloc;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
+        model_params.vram_swap                   = ctx_params.vram_swap && !no_alloc && device != nullptr;
 
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
@@ -960,23 +974,76 @@ struct mtmd_context {
         }
 
         // no_alloc only measures memory, nothing is computed
+        cb_eval = ctx_params.cb_eval;
+        cb_eval_user_data = ctx_params.cb_eval_user_data;
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   cb_eval, cb_eval_user_data);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
-        mtmd_subctx_params sctx_params {
+        subctx_params = {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
             /* warmup            */ ctx_params.warmup,
         };
-        if (models.v) {
-            ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
+        if (model_params.vram_swap) {
+            const char * env_borrow = std::getenv("MTMD_SWAP_BORROW");
+            const bool   try_borrow = env_borrow == nullptr || std::string(env_borrow) != "0";
+            if (try_borrow && text_model && llama_model_lend_begin(text_model, device)) {
+                lend_dev = device;
+                LOG_INF("%s: vram-swap borrows the memory of the text model weights\n", __func__);
+            }
+            try {
+                bool gpu_ok = true;
+                for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+                    if (m && !m->weights_to_device()) {
+                        gpu_ok = false;
+                    }
+                }
+                if (!gpu_ok) {
+                    throw std::runtime_error("failed to allocate mmproj weights on the device in vram-swap mode");
+                }
+                build_subcontexts();
+                // warmup validation done: drop all idle GPU memory
+                ggml_backend_sched_synchronize(backends->sched.get());
+                backends->release_compute();
+                for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+                    if (m) {
+                        m->weights_to_host();
+                    }
+                }
+                if (lend_dev) {
+                    llama_model_lend_end(text_model, lend_dev);
+                }
+                vram_swap = true;
+                vram_swap_active = true;
+            } catch (const std::exception & e) {
+                // GPU weight allocation or compute reserve failed: restore the
+                // host pointers and rebuild CPU-only backends, without
+                // reloading the GGUF
+                for (auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+                    if (m) {
+                        m->weights_to_host();
+                    }
+                }
+                LOG_WRN("%s: vram-swap GPU setup failed (%s), falling back to CPU-only backends\n", __func__, e.what());
+                device = nullptr; // the gen llama models below load on CPU too
+                cpu_fallback = true;
+                vram_swap_active = false;
+                ctx_v.reset();
+                ctx_a.reset();
+                ctx_gen_a.reset();
+                backends.reset();
+                if (lend_dev) {
+                    llama_model_lend_end(text_model, lend_dev);
+                    lend_dev = nullptr;
+                }
+                backends = std::make_unique<mtmd_backends>(nullptr, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
+                                                           cb_eval, cb_eval_user_data);
+                build_subcontexts();
+            }
+        } else {
+            build_subcontexts();
         }
-        if (models.a) {
-            ctx_a = std::make_unique<mtmd_subcontext>(*models.a, *backends, sctx_params);
-        }
-        if (models.gen_a) {
-            ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
-        }
+
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN && !no_alloc) {
             yue2_nar.reset(mtmd_yue2_nar_load(mmproj_fname, device, models.gen_a->hparams));
             yue2_flash_attn = ctx_params.flash_attn_type;
@@ -1041,6 +1108,48 @@ struct mtmd_context {
         if (ctx_a) {
             init_audio(ctx_params.warmup);
         }
+    }
+
+
+    void build_subcontexts() {
+        ctx_v.reset();
+        ctx_a.reset();
+        ctx_gen_a.reset();
+        if (models.v) {
+            ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, subctx_params);
+        }
+        if (models.a) {
+            ctx_a = std::make_unique<mtmd_subcontext>(*models.a, *backends, subctx_params);
+        }
+        if (models.gen_a) {
+            ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, subctx_params);
+        }
+    }
+
+    // rebuild the backends CPU-only, without reloading the GGUF: the weights
+    // are already in the host buffer, which the CPU scheduler reads directly
+    void enable_cpu_fallback() {
+        if (cpu_fallback || !vram_swap_active) {
+            return;
+        }
+        cpu_fallback = true;
+        vram_swap_active = false;
+        LOG_WRN("%s: falling back to CPU-only mmproj backends (vram-swap OOM)\n", __func__);
+        auto cpu_params = subctx_params;
+        cpu_params.warmup = false; // the CPU scheduler reserves on the first encode
+        ctx_v.reset();
+        ctx_a.reset();
+        ctx_gen_a.reset();
+        backends.reset();
+        int max_nodes = 0;
+        for (const auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
+            if (m) {
+                max_nodes = std::max(max_nodes, m->max_nodes);
+            }
+        }
+        backends = std::make_unique<mtmd_backends>(nullptr, n_threads, max_nodes, cb_eval, cb_eval_user_data);
+        subctx_params = cpu_params;
+        build_subcontexts();
     }
 
     void init_vision() {
@@ -1672,6 +1781,79 @@ private:
         return piece;
     }
 };
+
+
+// swaps the mmproj weights and the compute buffers into VRAM for the
+// duration of one encode, and back to the host afterwards. On a runtime
+// OOM it switches the context to CPU-only backends instead, so the encode
+// still runs (on CPU) and later encodes do not try the GPU again.
+class mtmd_gpu_swap_guard {
+    mtmd_context * ctx;
+    bool active = false;
+
+public:
+    explicit mtmd_gpu_swap_guard(mtmd_context * ctx_) : ctx(ctx_) {
+        if (ctx == nullptr || !ctx->vram_swap_active) {
+            return;
+        }
+        if (ctx->lend_dev && !llama_model_lend_begin(ctx->text_model, ctx->lend_dev)) {
+            throw std::runtime_error("the text model weights are already lent");
+        }
+        bool ok = true;
+        try {
+            for (auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+                if (m && !m->weights_to_device()) {
+                    ok = false;
+                }
+            }
+            if (ok && !ctx->backends->realloc_compute()) {
+                ok = false;
+            }
+        } catch (...) {
+            // the destructor does not run after a throw from here
+            swap_out();
+            throw;
+        }
+        if (!ok) {
+            swap_out();
+            ctx->enable_cpu_fallback();
+            return;
+        }
+        active = true;
+    }
+
+    ~mtmd_gpu_swap_guard() {
+        if (!active) {
+            return;
+        }
+        if (ctx->backends && ctx->backends->sched) {
+            ggml_backend_sched_synchronize(ctx->backends->sched.get());
+        }
+        swap_out();
+    }
+
+    // free the device memory of the mmproj, then give the text model its weights back
+    void swap_out() {
+        if (ctx->backends) {
+            ctx->backends->release_compute();
+        }
+        for (auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+            if (m) {
+                m->weights_to_host();
+            }
+        }
+        if (ctx->lend_dev) {
+            llama_model_lend_end(ctx->text_model, ctx->lend_dev);
+        }
+    }
+
+    mtmd_gpu_swap_guard(const mtmd_gpu_swap_guard &) = delete;
+    mtmd_gpu_swap_guard & operator=(const mtmd_gpu_swap_guard &) = delete;
+};
+
+bool mtmd_borrows_model_memory(const mtmd_context * ctx) {
+    return ctx->vram_swap_active && ctx->lend_dev != nullptr;
+}
 
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
@@ -2912,6 +3094,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
+        mtmd_gpu_swap_guard swap_guard(ctx);
         return mtmd_encode_chunk_impl(ctx, chunk, ctx->out_embd);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
@@ -4934,6 +5117,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
     std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
     try {
+        mtmd_gpu_swap_guard swap_guard(batch->ctx);
         return mtmd_batch_encode_impl(batch);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
@@ -5022,9 +5206,9 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
         const int32_t max_frames = (preproc && preproc->get_video_max_frames() > 0)
                                  ? preproc->get_video_max_frames() : 600;
         int32_t n = (int32_t)((double) src_n_frames * (double) cfg.fps / (double) src_fps);
-        n = std::min(std::max(2, n), std::min(max_frames, src_n_frames));
+        n = std::min(n, std::min(max_frames, src_n_frames));
         n = std::max(2, (n / 2) * 2);
-        cfg.n_frames = n;
+        cfg.n_frames = std::min(n, src_n_frames);
         // Leave frame_width/height = 0 so ffmpeg emits raw RGB24 and preprocess_video_frame applies exact Lanczos
         return cfg;
     }

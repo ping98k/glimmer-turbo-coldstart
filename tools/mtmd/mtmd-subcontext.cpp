@@ -165,6 +165,16 @@ mtmd_backends::~mtmd_backends() {
     }
 }
 
+void mtmd_backends::release_compute() {
+    if (sched) {
+        ggml_backend_sched_release_buffers(sched.get());
+    }
+}
+
+bool mtmd_backends::realloc_compute() {
+    return sched && ggml_backend_sched_realloc_buffers(sched.get());
+}
+
 std::map<ggml_backend_dev_t, size_t> mtmd_backends::get_mem_compute() const {
     std::map<ggml_backend_dev_t, size_t> res;
     for (ggml_backend_t b : ptrs) {
@@ -615,7 +625,9 @@ void mtmd_subcontext::warmup_steps() {
 
 mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
     ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
-    ggml_backend_sched_reserve(backends.sched.get(), gf);
+    if (!ggml_backend_sched_reserve(backends.sched.get(), gf)) {
+        throw std::runtime_error(mtmd_format("%s: failed to reserve compute buffers\n", __func__));
+    }
     backends.last_graph_sig = 0;
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());

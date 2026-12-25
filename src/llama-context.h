@@ -26,6 +26,7 @@ class llama_io_write_i;
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
 struct llama_memory_context_i;
+struct llama_hidraft;
 
 // stores copy of the memory in device buffer. used for fast state save/load
 struct llama_memory_buffer {
@@ -56,7 +57,12 @@ struct llama_context {
     //   - changing samplers
     //   - changing attention type
     //   - etc.
-    void sched_reserve();
+    void sched_reserve(bool sync = true);
+
+    // release the compute buffers of this context and of the contexts that
+    // share its scheduler pool (parent and children), keeping the reserved
+    // layout for a fast reacquire in sched_reserve()
+    void sched_release_family();
 
     void synchronize();
 
@@ -85,6 +91,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    const llama_top_k_row * get_top_k_ith(int32_t i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -252,6 +259,8 @@ struct llama_context {
             int64_t                          t_loop_start);
 
 private:
+    friend struct llama_hidraft;
+
     //
     // output
     //
@@ -292,6 +301,9 @@ public:
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+
+    // tokens of the largest ubatch that the compute buffer is reserved for
+    uint32_t n_tokens_reserve() const;
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -442,6 +454,10 @@ private:
 
     bool sched_need_reserve = true;
 
+    // the compute buffers were released by sched_release_family() and must be
+    // reallocated (from the retained layout) before the next graph is computed
+    bool sched_buffers_released = false;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
@@ -491,6 +507,30 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // the batches of a speculative step alternate between a few shapes (tree sizes, feature injection of a DFlash draft context):
+    // each shape keeps its own scheduler and results, so that none is rebuilt every step. The compute buffers are shared
+    struct sched_slot {
+        uint32_t                            key;
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res;
+        llm_graph_result *                  gf_res_active = nullptr;
+    };
+    std::vector<sched_slot> sched_slots;
+    size_t sched_slot_get(uint32_t key);
+    void   sched_slot_swap(size_t i); // swaps the main scheduler with the one of the slot, the second call restores it
+
+    // top-k of the output rows computed on the device, the whole rows stay there until somebody reads them (SMALLOPS_TOPK=0: off)
+    struct topk_state {
+        static constexpr int64_t max_rows = 256; // larger batches copy the logits as before
+
+        bool                         active = false; // logits.data is only valid for the rows in fetched
+        std::vector<bool>            fetched;
+        ggml_backend_t               backend = nullptr;
+        ggml_backend_buffer_ptr      buf;            // host, llama_top_k_row per row
+    } topk;
+    bool topk_compute(ggml_backend_t backend, const ggml_tensor * t_logits, int64_t n_rows);
+    void topk_fetch(int64_t row);                    // -1: all rows
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -520,6 +560,17 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // Lossless HiDraft state (owned by common/speculative.cpp, see llama-hidraft-state.h)
+    llama_hidraft *         hidraft_state = nullptr;
+    bool                    hidraft_decode = false;
+    bool                    hidraft_capture = false;
+    bool                    hidraft_tap_q = false;
+    int32_t                 hidraft_score_layer = -1;
+    ggml_context_ptr        ctx_hidraft_dev;
+    ggml_backend_buffer_ptr buf_hidraft_dev;
+    ggml_tensor *           hidraft_kv_dev = nullptr;
+    ggml_tensor *           hidraft_mask_dev = nullptr;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

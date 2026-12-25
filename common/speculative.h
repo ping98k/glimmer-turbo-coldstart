@@ -2,8 +2,63 @@
 
 #include "llama.h"
 #include "common.h"
+#include "spec-suffix-v5.h"
+#include "spec-tree.h"
+#include "spec-ze.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 struct common_speculative;
+
+// Dynamic per-batch draft budget: k draft tokens per sequence, a draft
+// tree (single-stream only), suffix-only drafting, or plain decode.
+// Invariant for B in 1..64: B * (k + 1) <= 64 (for B > 64, k = 0 and
+// plain = true, i.e. one output row per sequence, clamped by n_batch).
+struct common_spec_budget {
+    int32_t k           = 15;
+    bool    use_tree    = false;
+    bool    suffix_only = false;
+    bool    plain       = false;
+};
+
+// GLIMMER_SPEC_DYNAMIC_KB: default 1 (enabled); 0 disables the dynamic
+// mapping and common_spec_budget_for_batch() returns the legacy budget.
+inline bool spec_dynamic_kb_enabled() {
+    const char * e = getenv("GLIMMER_SPEC_DYNAMIC_KB");
+    if (e == nullptr || e[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
+             std::strcmp(e, "no") == 0 || std::strcmp(e, "off") == 0);
+}
+
+inline common_spec_budget common_spec_budget_for_batch(int32_t B) {
+    if (B <= 0) {
+        return { 0, false, false, true };
+    }
+    if (!spec_dynamic_kb_enabled()) {
+        return { 15, B == 1, false, false };
+    }
+    // Invariant for B in 1..64: B*(k+1) <= 64 (fused u4 activation column limit).
+    if (B == 1) {
+        return { 15, true, false, false }; // 16 rows, tree
+    }
+    if (B == 2) {
+        return { 7, false, false, false }; // 16 rows on fast u4<3> (+14% pure over k=15)
+    }
+    if (B <= 4) {
+        return { 7, false, false, false }; // 24..32 rows on fast u4<3> (~343 tok/s at N=4)
+    }
+    if (B <= 16) {
+        return { 3, false, true, false }; // 5..16 lanes: suffix-only (zero 15ms DFlash tax, 400+ at N=8)
+    }
+    if (B <= 32) {
+        return { 1, false, true, false };
+    }
+    return { 0, false, false, true };
+}
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -29,6 +84,10 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// effective number of sequences the draft context (and the speculative state) is sized for:
+// draft.n_parallel (0 - inherit n_parallel), clamped to n_parallel
+int32_t common_speculative_draft_n_parallel(const common_params_speculative * spec, int32_t n_parallel);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
@@ -43,8 +102,26 @@ struct common_speculative_output_limits {
 };
 
 // return the output limits needed for speculative decoding
+// n_draft_cap > 0: only the first n_draft_cap sequences draft, the rest need a single output row each
 common_speculative_output_limits common_speculative_get_output_limits(
-        int32_t n_batch, int32_t n_parallel, int32_t n_draft);
+        int32_t n_batch, int32_t n_parallel, int32_t n_draft, int32_t n_draft_cap = 0);
+
+struct common_speculative_draft_geometry {
+    int32_t n_block_tokens;  // tokens in one draft forward decode block
+    int32_t n_verify_tokens; // max returned draft prefix to verify
+    bool    fits;            // false when the full block does not fit in n_ctx at pos0
+};
+
+// DFlash2 draft block geometry at pos0; full_block keeps the trained block and truncates the returned prefix
+common_speculative_draft_geometry common_speculative_draft_dflash2_geometry(
+        bool full_block, int32_t n_max, int32_t block_size, int64_t pos0, int64_t n_ctx);
+
+// Lossless HiDraft (arXiv:2612.14420): GLIMMER_HIDRAFT=0 disables, unset/auto/1 enables
+// the host page store for the single-stream all-SWA DFlash2 drafter at pos >= 4096.
+bool common_speculative_hidraft_enabled();
+
+// number of currently active generation/prompt slots; HiDraft falls back to SWA when > 1
+void common_speculative_set_active_seqs(common_speculative * spec, int32_t n_active);
 
 // return true if the target and draft models have compatible vocabs
 bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
@@ -79,6 +156,16 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // set it to make draft-dflash2 draft a tree of common_draft_tree_n() nodes, result then holds the tokens of nodes 1..n-1
+    common_draft_tree * result_tree = nullptr;
+    // mean entropy of the target distribution over the last tokens, a feature of the tree policy
+    float entropy = 0.3f;
+
+    // suffix-only drafting: try the suffix drafter, skip the model draft on a miss
+    bool suffix_only = false;
+    // false: never run the model draft for this sequence
+    bool allow_model = true;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -86,14 +173,21 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
+// drop the draft state of a sequence: no draft is generated until a new prompt is injected
+void common_speculative_invalidate(common_speculative * spec, llama_seq_id seq_id);
+
+// true if the sequence can draft: its draft state is valid for the current prompt
+bool common_speculative_can_draft(const common_speculative * spec, llama_seq_id seq_id);
+
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
-// informs the speculative context that n_accepted tokens were accepted by the target model
-void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// informs the speculative context that n_accepted tokens were accepted by the target model;
+// bonus_token is the target's sampled token following the accepted drafts (LLAMA_TOKEN_NULL if unknown)
+void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, llama_token bonus_token = LLAMA_TOKEN_NULL);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

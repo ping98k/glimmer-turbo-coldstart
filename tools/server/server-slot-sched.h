@@ -229,6 +229,9 @@ struct server_slot_info {
     // the slot runs a task whose prompt a new task can copy, see select_donor()
     bool can_donate = false;
 
+    // the slot can draft with ctx_dft (speculative decoding, below the draft cap)
+    bool can_draft = false;
+
     // tokens of the task that are processed, -1 if the task has not started yet
     int32_t n_task_done = -1;
     // KV preemption

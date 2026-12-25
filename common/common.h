@@ -9,6 +9,8 @@
 #include "llama.h"
 
 #include <array>
+#include <cstddef>
+#include <limits>
 #include <list>
 #include <set>
 #include <sstream>
@@ -358,6 +360,9 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    // DFlash2: keep trained block geometry, truncate returned prefix (default on; GLIMMER_SPEC_FULL_BLOCK=0 disables)
+    bool full_block = true;
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -370,6 +375,11 @@ struct common_params_speculative_draft {
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
+
+    // number of sequences the draft context (and the speculative state) is sized for,
+    // 0 - inherit n_parallel; a cap below n_parallel drafts only slots with id < cap,
+    // the other slots decode from the target only
+    int32_t n_parallel = 0;
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
@@ -408,6 +418,11 @@ struct common_params_speculative {
 
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;
+
+    // load-aware speculation cutoff for the server: when the number of batch-compatible
+    // generating slots exceeds this, skip speculative drafting for that round and decode
+    // from the target only (0 - always speculate as before)
+    int32_t spec_busy_max = 0;
 
     common_params_speculative_ngram_mod ngram_mod;
     common_params_speculative_ngram_map ngram_simple;
@@ -487,6 +502,7 @@ struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
+    int32_t n_batch_prefill       =     0; // Sarathi-Serve mixed prefill/decode limit: max prompt tokens admitted per batch alongside decode tokens (0 = no limit beyond n_batch)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
@@ -625,6 +641,8 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for the K of the SWA layers, GGML_TYPE_COUNT: same as cache_type_k
+    ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for the V of the SWA layers, GGML_TYPE_COUNT: same as cache_type_v
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
@@ -645,6 +663,7 @@ struct common_params {
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+    bool mmproj_vram_swap = false;              // stage mmproj weights on the host, swap into VRAM per encode
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
@@ -1134,12 +1153,22 @@ struct common_memory {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
-    void init(llama_context * ctx_tgt, llama_context * ctx_dft = nullptr);
+    // the draft context is only sized for the first n_seq_dft_max sequence ids
+    // (--spec-draft-n-parallel, see common_params_speculative_draft::n_parallel);
+    // -1 means every id is valid. seq_*() must never touch ctx_dft for other ids.
+    int32_t n_seq_dft_max = -1;
+
+    void init(llama_context * ctx_tgt, llama_context * ctx_dft = nullptr, int32_t n_seq_dft_max = -1);
+
+    bool draft_seq_valid(llama_seq_id seq_id) const;
 
     // aborts execution on failure
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+
+    // see llama_memory_seq_keep_batch()
+    void seq_keep_batch(llama_seq_id seq_id, const std::vector<int32_t> & idxs) const;
 };
 
 //
@@ -1160,6 +1189,7 @@ struct common_batch {
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        int32_t      tree_parent = -1; // batch index of the parent in tokens, see llama_batch_ext_set_tree_parent()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
     };
@@ -1387,8 +1417,60 @@ struct common_no_init_allocator : std::allocator<T> {
 #endif
 };
 
+// Host buffer type used for pinned prompt-cache state data, set once the
+// target model is loaded (see server-context.cpp). nullptr = pageable heap.
+void common_state_data_set_buft(ggml_backend_buffer_type_t buft);
+ggml_backend_buffer_type_t common_state_data_get_buft();
+
+// Pinned-memory budget for common_state_data. GLIMMER_PINNED_CACHE_MB
+// (MiB, default 4096) caps the total bytes held in pinned buffers; an
+// explicit override set via common_pinned_cache_set_budget_bytes() wins
+// over the environment. Allocations that would exceed the budget fall
+// back to the pageable heap instead of failing.
+size_t common_pinned_cache_budget_bytes();
+void   common_pinned_cache_set_budget_bytes(size_t bytes); // SIZE_MAX clears the override
+size_t common_pinned_cache_used_bytes();
+
+// Backing storage for one allocation, implemented in common.cpp.
+void * common_pinned_allocate(size_t bytes);
+void   common_pinned_deallocate(void * p, size_t bytes);
+
+// Allocator for sequence state data: pinned host memory while the budget
+// lasts, pageable ::operator new storage once it is exhausted or no host
+// buffer type has been set. Elements are left uninitialized, as with
+// common_no_init_allocator; callers must fill them before use.
+template <typename T>
+struct common_pinned_allocator {
+    using value_type      = T;
+    using size_type       = std::size_t;
+    using difference_type = std::ptrdiff_t;
+    using pointer         = T *;
+    using const_pointer   = const T *;
+    using reference       = T &;
+    using const_reference = const T &;
+
+    template <typename U> struct rebind { using other = common_pinned_allocator<U>; };
+
+    common_pinned_allocator() = default;
+    template <typename U> common_pinned_allocator(const common_pinned_allocator<U> &) {}
+
+    template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+    template <typename U> void destroy(U * p) { p->~U(); }
+
+    T * allocate(size_t n) {
+        return (T *) common_pinned_allocate(n * sizeof(T));
+    }
+
+    void deallocate(T * p, size_t n) {
+        common_pinned_deallocate((void *) p, n * sizeof(T));
+    }
+
+    template <typename U> bool operator==(const common_pinned_allocator<U> &) const { return true; }
+    template <typename U> bool operator!=(const common_pinned_allocator<U> &) const { return false; }
+};
+
 // sequence state data, filled by llama_state_seq_get_data_ext()
-using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+using common_state_data = std::vector<uint8_t, common_pinned_allocator<uint8_t>>;
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

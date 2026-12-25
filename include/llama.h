@@ -406,6 +406,8 @@ extern "C" {
 
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
+        enum ggml_type type_k_swa; // data type for K in the SWA cache, GGML_TYPE_COUNT: same as type_k [EXPERIMENTAL]
+        enum ggml_type type_v_swa; // data type for V in the SWA cache, GGML_TYPE_COUNT: same as type_v [EXPERIMENTAL]
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
@@ -1152,6 +1154,25 @@ extern "C" {
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+
+    // Reserve the compute buffers for the current settings now, not at the next decode
+    LLAMA_API bool llama_reserve(struct llama_context * ctx);
+
+    // Release the compute buffers of this context (and of the contexts that
+    // share its scheduler pool), retaining the reserved layout so the next
+    // llama_decode() / llama_encode() can reallocate them without reserving
+    // again. Frees GPU compute memory while the weights stay allocated.
+    // The context must be synchronized by the caller; this function
+    // synchronizes the scheduler family itself.
+    LLAMA_API void llama_sched_release(struct llama_context * ctx);
+
+    // Lend the memory of the model weights on this device to the buffers that
+    // the calling thread allocates, until llama_model_lend_end(). The weights
+    // wait in host memory and return to the same addresses at the end.
+    // No context may use the model in this time, and the new buffers must be
+    // freed before the end. Returns false if the device does not support it.
+    LLAMA_API bool llama_model_lend_begin(const struct llama_model * model, ggml_backend_dev_t dev);
+    LLAMA_API void llama_model_lend_end  (const struct llama_model * model, ggml_backend_dev_t dev);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

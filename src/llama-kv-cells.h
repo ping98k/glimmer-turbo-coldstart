@@ -88,6 +88,8 @@ public:
         has_shift = false;
 
         used.clear();
+        n_shared = 0;
+        n_invalid_pos = 0;
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
@@ -125,6 +127,60 @@ public:
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);
 
         return pos[i] == -1;
+    }
+
+    // the positions of the first n cells, -1 for the cells without the sequence
+    void get_seq_pos(llama_seq_id seq_id, llama_pos * dst, uint32_t n) const {
+        std::copy_n(pos.begin(), n, dst);
+        if (seq_pos[seq_id].size() != used.size()) {
+            for (uint32_t i = 0; i < n; ++i) {
+                dst[i] = pos[i] >= 0 && seq[i].test(seq_id) ? pos[i] : -1;
+            }
+        }
+    }
+
+    // true if a used cell cannot be represented by one packed (seq_id, pos) mask-free
+    // entry: it belongs to more than one sequence (e.g. after seq_cp in a unified cache)
+    // or its position does not fit in pos_limit values. For the default limit
+    // (1 << 23, GLIMMER_MASK_FREE_POS_LIMIT) this is answered in O(1) from the
+    // maintained n_shared / n_invalid_pos counters, which are exact by
+    // construction (see counters_refresh); only a non-default pos_limit falls
+    // back to scanning the used cells.
+    // Cells with no sequence are packable as the -1 sentinel, not unpackable.
+    bool has_unpackable_cell(uint32_t pos_limit) const {
+        if (pos_limit == (1u << 23)) {
+            return n_shared > 0 || n_invalid_pos > 0;
+        }
+        for (const uint32_t i : used) {
+            if (seq[i].count() > 1 || pos[i] < 0 || (uint32_t) pos[i] >= pos_limit) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // true if any used cell belongs to more than one sequence (e.g. after seq_cp
+    // in a unified cache). The cascade mask (kv_pos [n_kv, 2]) represents such
+    // cells with an active-sequence bitmask instead of one packed entry.
+    // O(1) from the maintained n_shared counter.
+    bool has_shared_cell() const {
+        return n_shared > 0;
+    }
+
+    // true if any used cell has a position outside [0, pos_limit), i.e. one that
+    // cannot be written unpacked in the row 0 of a cascade kv_pos tensor.
+    // O(1) from the maintained n_invalid_pos counter for the default limit
+    // (1 << 23); a non-default pos_limit falls back to scanning the used cells.
+    bool has_invalid_pos(uint32_t pos_limit) const {
+        if (pos_limit == (1u << 23)) {
+            return n_invalid_pos > 0;
+        }
+        for (const uint32_t i : used) {
+            if (pos[i] < 0 || (uint32_t) pos[i] >= pos_limit) {
+                return true;
+            }
+        }
+        return false;
     }
 
     uint32_t get_used() const {
@@ -184,6 +240,16 @@ public:
 
             assert(shift[idx] == 0);
         }
+        // as before, the snapshot's seq_pos is left unpopulated (only
+        // pos / ext / seq are restored by set()); populate used and recount
+        // the O(1) counters so has_* describe the copied content on every
+        // path, including the non-default pos_limit fallback scan.
+        for (uint32_t j = 0; j < n; ++j) {
+            if (res.pos[j] != -1) {
+                res.used.insert(j);
+            }
+        }
+        res.counters_recount();
 
         return res;
     }
@@ -203,6 +269,12 @@ public:
 
             assert(shift[idx] == 0);
         }
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            if (res.pos[j] != -1) {
+                res.used.insert(j);
+            }
+        }
+        res.counters_recount();
 
         return res;
     }
@@ -213,6 +285,8 @@ public:
 
         for (uint32_t j = 0; j < other.pos.size(); ++j) {
             const auto idx = i + j;
+            const bool was_shared  = cell_is_shared(idx);
+            const bool was_invalid = cell_is_invalid_pos(idx);
 
             if (pos[idx] == -1 && other.pos[j] != -1) {
                 used.insert(i + j);
@@ -234,6 +308,8 @@ public:
                 seq_pos_add(i + j);
             }
 
+            counters_refresh(i + j, was_shared, was_invalid);
+
             assert(shift[idx] == 0);
         }
     }
@@ -244,6 +320,8 @@ public:
 
         for (uint32_t j = 0; j < other.pos.size(); ++j) {
             const auto idx = idxs[j];
+            const bool was_shared  = cell_is_shared(idx);
+            const bool was_invalid = cell_is_invalid_pos(idx);
 
             if (pos[idx] == -1 && other.pos[j] != -1) {
                 used.insert(idx);
@@ -265,6 +343,8 @@ public:
                 seq_pos_add(idx);
             }
 
+            counters_refresh(idx, was_shared, was_invalid);
+
             assert(shift[idx] == 0);
         }
     }
@@ -273,6 +353,8 @@ public:
     void rm(uint32_t i) {
         assert(i < pos.size());
         assert(pos[i] != -1);
+        const bool was_shared  = cell_is_shared(i);
+        const bool was_invalid = cell_is_invalid_pos(i);
 
         seq_pos_rm(i);
         seq[i].reset();
@@ -282,6 +364,7 @@ public:
         shift[i] = 0;
 
         used.erase(i);
+        counters_refresh(i, was_shared, was_invalid);
     }
 
     // note: call only if the cell has seq_id
@@ -291,6 +374,8 @@ public:
         assert(seq[i].test(seq_id));
         assert(pos[i] != -1);
         assert(seq_id >= 0);
+        const bool was_shared  = cell_is_shared(i);
+        const bool was_invalid = cell_is_invalid_pos(i);
 
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, i);
@@ -301,10 +386,12 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            counters_refresh(i, was_shared, was_invalid);
 
             return true;
         }
 
+        counters_refresh(i, was_shared, was_invalid);
         return false;
     }
 
@@ -332,6 +419,8 @@ public:
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
+        const bool was_shared  = cell_is_shared(i);
+        const bool was_invalid = cell_is_invalid_pos(i);
 
         if (seq[i].test(seq_id)) {
             seq_pos_rm(i);
@@ -340,6 +429,7 @@ public:
             seq[i].set(seq_id);
             seq_pos_inc(seq_id, i);
 
+            counters_refresh(i, was_shared, was_invalid);
             return false;
         }
 
@@ -352,6 +442,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            counters_refresh(i, was_shared, was_invalid);
 
             return true;
         }
@@ -415,9 +506,12 @@ public:
         assert(i < pos.size());
         assert(pos[i] != -1);
         assert(!seq[i].test(seq_id));
+        const bool was_shared  = cell_is_shared(i);
+        const bool was_invalid = cell_is_invalid_pos(i);
 
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, i);
+        counters_refresh(i, was_shared, was_invalid);
     }
 
     // return the sequence id of this cell
@@ -589,10 +683,13 @@ public:
         assert(i < pos.size());
         assert(pos[i] == -1);
         assert(seq[i].none());
+        const bool was_shared  = cell_is_shared(i);
+        const bool was_invalid = cell_is_invalid_pos(i);
 
         pos[i] = p;
 
         used.insert(i);
+        counters_refresh(i, was_shared, was_invalid);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -606,6 +703,8 @@ public:
     bool pos_add(uint32_t i, llama_pos d) {
         assert(i < pos.size());
         assert(pos[i] != -1);
+        const bool was_shared  = cell_is_shared(i);
+        const bool was_invalid = cell_is_invalid_pos(i);
 
         seq_pos_rm(i);
 
@@ -620,11 +719,13 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            counters_refresh(i, was_shared, was_invalid);
 
             return true;
         }
 
         seq_pos_add(i);
+        counters_refresh(i, was_shared, was_invalid);
 
         return false;
     }
@@ -635,6 +736,8 @@ public:
     void pos_div(uint32_t i, int d) {
         assert(i < pos.size());
         assert(pos[i] != -1);
+        const bool was_shared  = cell_is_shared(i);
+        const bool was_invalid = cell_is_invalid_pos(i);
 
         const llama_pos p_old = pos[i];
 
@@ -644,12 +747,64 @@ public:
         shift[i] += p_old - pos[i];
 
         seq_pos_add(i);
+        counters_refresh(i, was_shared, was_invalid);
 
         has_shift = true;
     }
 
 private:
     bool has_shift = false;
+
+    // O(1) counters backing has_shared_cell() / has_invalid_pos() / has_unpackable_cell()
+    // for the default position limit (1 << 23). Kept exact by counters_refresh()
+    // at every mutation of pos / seq / used (reset, set, rm, seq_rm, seq_keep,
+    // seq_add, pos_set, pos_add, pos_div, and counters_recount() for cp()).
+    // The seq_pos_* helpers only maintain seq_pos / seq_bits, never pos / seq /
+    // used, so they need no counter work of their own.
+    uint32_t n_shared = 0;      // used cells with pos[i] >= 0 && seq[i].count() > 1
+    uint32_t n_invalid_pos = 0; // used cells with pos[i] < 0 || (uint32_t) pos[i] >= (1u << 23)
+
+    bool cell_is_shared(uint32_t i) const {
+        return used.count(i) != 0 && pos[i] >= 0 && seq[i].count() > 1;
+    }
+
+    bool cell_is_invalid_pos(uint32_t i) const {
+        return used.count(i) != 0 && (pos[i] < 0 || (uint32_t) pos[i] >= (1u << 23));
+    }
+
+    // adjust the counters for one cell after a mutation, given its
+    // classification captured before the mutation.
+    void counters_refresh(uint32_t i, bool was_shared, bool was_invalid) {
+        const bool now_shared  = cell_is_shared(i);
+        const bool now_invalid = cell_is_invalid_pos(i);
+        if (now_shared && !was_shared) {
+            ++n_shared;
+        } else if (!now_shared && was_shared) {
+            --n_shared;
+        }
+        if (now_invalid && !was_invalid) {
+            ++n_invalid_pos;
+        } else if (!now_invalid && was_invalid) {
+            --n_invalid_pos;
+        }
+    }
+
+    // recount both counters from pos / seq (pos[i] != -1 counts as used), for
+    // cp() snapshots whose used set is left unpopulated as before.
+    void counters_recount() {
+        n_shared = 0;
+        n_invalid_pos = 0;
+        for (uint32_t i = 0; i < pos.size(); ++i) {
+            if (pos[i] != -1) {
+                if (pos[i] >= 0 && seq[i].count() > 1) {
+                    ++n_shared;
+                }
+                if (pos[i] < 0 || (uint32_t) pos[i] >= (1u << 23)) {
+                    ++n_invalid_pos;
+                }
+            }
+        }
+    }
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;

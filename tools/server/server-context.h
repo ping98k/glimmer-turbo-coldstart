@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -13,6 +15,18 @@
 
 struct server_context_impl; // private implementation
 struct mtmd_helper_video_decoder; // see mtmd-helper.h
+
+// Sarathi-Serve mixed prefill/decode limit (see --prefill-batch-size):
+// returns n_batch unless another slot is actively decoding (n_decoding > 0)
+// and a prefill limit is configured, in which case at most
+// n_decode_tokens + n_batch_prefill tokens may be admitted (never more
+// than n_batch).  Solo cold prefill (n_decoding == 0) runs the full
+// n_batch/ubatch.  GLIMMER_PREFILL_CAP_SOLO=1 forces the cap on solo
+// batches too (default 0 = uncapped solo).
+int32_t get_prompt_batch_limit(int32_t n_batch, int32_t n_decode_tokens,
+                               int32_t n_decoding, int32_t n_batch_prefill);
+// True when GLIMMER_PREFILL_CAP_SOLO is set to a non-zero value.
+bool glimmer_prefill_cap_solo_enabled();
 
 struct server_context_meta {
     std::string build_info;

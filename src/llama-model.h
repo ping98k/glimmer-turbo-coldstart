@@ -1048,6 +1048,9 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // the largest weights buffer on the device, nullptr if there is none
+    ggml_backend_buffer_t largest_buffer(ggml_backend_dev_t dev) const;
+
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
     size_t lazy_size() const;
 

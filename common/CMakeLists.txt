@@ -109,6 +109,11 @@ add_library(${TARGET}
     reasoning-budget.h
     sampling.cpp
     sampling.h
+    spec-dfork-pmi.h
+    spec-suffix-v5.h
+    spec-tree.cpp
+    spec-tree.h
+    spec-ze.h
     speculative.cpp
     speculative.h
     subproc.cpp

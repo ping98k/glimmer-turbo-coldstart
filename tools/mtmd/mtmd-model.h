@@ -1284,8 +1284,29 @@ struct mtmd_model {
 
     // weights
     ggml_context_ptr        ctx_data;
-    ggml_backend_buffer_ptr buf;
+    ggml_backend_buffer_ptr buf; // the persistent host buffer in vram_swap mode, otherwise the weights buffer
     std::map<ggml_backend_dev_t, size_t> mem_weights;
+
+    // vram_swap: transient device buffer holding copies of the weights
+    ggml_backend_buffer_ptr buf_dev;
+    ggml_backend_buffer_type_t buft_dev = nullptr;
+
+    // one entry per weight tensor loaded in vram_swap mode: where its data
+    // lives in the host buffer, so it can be copied to buf_dev on demand
+    struct weight_span {
+        ggml_tensor * t;
+        void * host_data;
+        size_t nbytes;
+    };
+    std::vector<weight_span> weight_spans;
+
+    // allocate buf_dev (if needed) and copy every weight from the host
+    // buffer to it. Returns false cleanly on allocation failure, leaving
+    // the tensors pointing at the host buffer.
+    bool weights_to_device();
+
+    // free buf_dev and restore every weight tensor to the host buffer
+    void weights_to_host();
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;
@@ -1727,6 +1748,7 @@ struct mtmd_model_params {
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
     bool no_alloc = false; // only create the tensors, do not read their data
+    bool vram_swap = false; // load the weights into a host buffer and stage them on the device on demand
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
 };

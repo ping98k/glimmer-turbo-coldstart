@@ -73,6 +73,24 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// Free the compute buffers in the shared pool, preserving the buf_tallocs plan
+// (the per-chunk max sizes) so the buffers can be reallocated without replanning
+// any graph. Invalidates every tensor allocated in the freed buffers:
+// pool->gen is bumped and galloc->alloc_gen is set to UINT64_MAX.
+// Safe to call when the buffers are already freed. A no-op while the pool is
+// shared (n_users > 1): the buffers are still referenced by sibling allocators
+// and are freed only with the last user, via ggml_gallocr_free().
+GGML_API void ggml_gallocr_release_buffers(ggml_gallocr_t galloc);
+
+// Reallocate the compute buffers from the retained buf_tallocs plan, without
+// replanning any graph. Buffers that are already allocated are kept, and a
+// shared pool is reallocated with the retained per-chunk max sizes as the
+// floor for every chunk. Returns false cleanly on allocation failure:
+// buffers allocated by the failed call are freed and nulled (buffers that
+// were already allocated are kept), the caller must not use the allocator
+// until it is reserved again.
+GGML_API bool ggml_gallocr_realloc_buffers(ggml_gallocr_t galloc);
+
 // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 // and are freed with the last of these allocators
 // graphs of allocators that share buffers must not be computed at the same time, the caller orders them

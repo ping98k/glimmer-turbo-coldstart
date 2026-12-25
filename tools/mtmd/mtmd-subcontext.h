@@ -66,6 +66,14 @@ struct mtmd_backends {
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 
+    // free the scheduler compute buffers, retaining the reserved layout
+    void release_compute();
+
+    // reallocate the compute buffers freed by release_compute() from the
+    // retained layout, without replanning any graph. Returns false on
+    // allocation failure.
+    bool realloc_compute();
+
     mtmd_backends(const mtmd_backends &) = delete;
     mtmd_backends & operator=(const mtmd_backends &) = delete;
 };

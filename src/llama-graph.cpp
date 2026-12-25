@@ -1,3 +1,4 @@
+#include "ggml-lprof.h"
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -19,6 +20,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -28,7 +30,52 @@
 #include <string>
 #include <unordered_set>
 
+static bool glimmer_mask_free_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GLIMMER_MASK_FREE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// GLIMMER_CASCADE_ATTN, same semantics as GLIMMER_MASK_FREE: unset means
+// enabled, GLIMMER_CASCADE_ATTN=0 restores the exact legacy packed mask.
+static bool glimmer_cascade_attn_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GLIMMER_CASCADE_ATTN");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // dedup helpers
+
+static bool can_use_compact_attn_mask(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    if (!glimmer_mask_free_enabled() || cparams.training || ubatch.is_pos_2d() || ubatch.tree_parent != nullptr) {
+        return false;
+    }
+    // The packed mask-free entry holds seq_id in 8 bits and pos in 23 bits:
+    // contexts that could ever exceed either range fall back to the dense mask.
+    // (llama_kv_cache::can_use_compact_mask also rejects any actual seq_id or
+    // position outside the range, so a context below these bounds that grows
+    // into one still falls back per ubatch.)
+    // The cascade mask packs the ubatch slot (<= 32) instead of the raw seq_id
+    // and keeps cell positions unpacked, so it is not bound by the 8-bit
+    // seq_id / 23-bit position ranges of the legacy packing; the cache-side
+    // check enforces the cascade limits per ubatch instead.
+    if (!glimmer_cascade_attn_enabled() || !mctx->use_cascade_mask(ubatch)) {
+        if (cparams.n_seq_max >= 256 || cparams.n_ctx >= (1u << 23)) {
+            return false;
+        }
+    }
+    if (cparams.fused_kv_rows && cparams.kv_unified && mctx->get_n_kv_rows() > 0) {
+        return false;
+    }
+    return mctx->can_use_compact_mask(ubatch, cparams.flash_attn, cparams.causal_attn);
+}
 
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
@@ -69,11 +116,47 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+static bool can_use_compact_tree_mask(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    static const bool enabled = [] {
+        const char * e = getenv("GLIMMER_TREE_MASK_FREE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled && glimmer_mask_free_enabled() &&
+           cparams.flash_attn && cparams.causal_attn &&
+           mctx->use_tree_mask(ubatch) &&
+           (mctx->get_n_kv() % 64) == 0 &&
+           ubatch.n_tokens <= 64 &&
+           !mctx->use_cascade_mask(ubatch);
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
+    const bool is_compact_tree   = attn_mask.tree != nullptr && attn_mask.kv_pos == attn_mask.tree;
+    const bool want_compact_tree = attn_mask.compact_allowed && can_use_compact_tree_mask(mctx, ubatch, cparams);
+    if (is_compact_tree != want_compact_tree) {
+        return false;
+    }
+    if (want_compact_tree) {
+        return attn_mask.n_kv == mctx->get_n_kv() &&
+               attn_mask.tree->ne[0] == (int64_t) (attn_mask.n_kv + 4*ubatch.n_tokens);
+    }
+
+    const bool want_compact = attn_mask.compact_allowed && can_use_compact_attn_mask(mctx, ubatch, cparams);
+    if ((attn_mask.kv_pos != nullptr) != want_compact) {
+        return false;
+    }
+    if (want_compact) {
+        return attn_mask.kv_pos->ne[0] == (int64_t) mctx->get_n_kv() &&
+               attn_mask.kv_pos->ne[1] == (mctx->use_cascade_mask(ubatch) ? 2 : 1) &&
+               attn_mask.q_pos != nullptr && attn_mask.q_pos->ne[0] == (int64_t) ubatch.n_tokens;
+    }
+
     const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
@@ -83,6 +166,10 @@ static bool can_reuse_attn_mask(
 
     // the previous mask and the current ubatch must agree on the layout
     if (use_rows != (attn_mask.rows != nullptr)) {
+        return false;
+    }
+
+    if (attn_mask.tree ? !mctx->use_tree_mask(ubatch) : !use_rows && cparams.flash_attn && mctx->use_tree_mask(ubatch)) {
         return false;
     }
 
@@ -106,15 +193,44 @@ static llm_attn_mask build_attn_inp_attn_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        bool allow_compact = false) {
     llm_attn_mask attn_mask;
 
-    attn_mask.n_kv = mctx->get_n_kv();
+    attn_mask.n_kv            = mctx->get_n_kv();
+    attn_mask.compact_allowed = allow_compact;
 
     const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
+        if (cparams.flash_attn && mctx->use_tree_mask(ubatch)) {
+            attn_mask.tree = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, attn_mask.n_kv + 4*ubatch.n_tokens);
+            ggml_set_input(attn_mask.tree);
+            ggml_set_name(attn_mask.tree, "attn_inp_tree_mask");
+            if (allow_compact && can_use_compact_tree_mask(mctx, ubatch, cparams)) {
+                attn_mask.kv_pos = attn_mask.tree;
+                attn_mask.q_pos  = attn_mask.tree;
+                attn_mask.raw    = nullptr;
+            } else {
+                attn_mask.raw = ggml_tree_mask(ctx, attn_mask.tree, ubatch.n_tokens, mctx->get_n_swa());
+            }
+            return attn_mask;
+        }
+        if (allow_compact && can_use_compact_attn_mask(mctx, ubatch, cparams)) {
+            // cascade: [n_kv, 2] (unpacked pos + active-sequence bitmask)
+            if (mctx->use_cascade_mask(ubatch)) {
+                attn_mask.kv_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, attn_mask.n_kv, 2);
+            } else {
+                attn_mask.kv_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, attn_mask.n_kv);
+            }
+            ggml_set_input(attn_mask.kv_pos);
+            ggml_set_name(attn_mask.kv_pos, "attn_inp_kv_pos");
+            attn_mask.q_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_input(attn_mask.q_pos);
+            ggml_set_name(attn_mask.q_pos, "attn_inp_q_pos");
+            return attn_mask;
+        }
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
@@ -134,6 +250,14 @@ static llm_attn_mask build_attn_inp_attn_mask(
 // impl
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+    if (tok_rows) {
+        for (int32_t i = 0; i < (int32_t) ubatch->n_tokens; ++i) {
+            ggml_backend_tensor_set(tok_rows, (const char *) tok_embd->data + ubatch->token[i]*tok_embd->nb[1], i*tok_rows->nb[1], tok_rows->nb[1]);
+            ggml_backend_tensor_set(tok_idxs, &i, i*sizeof(i), sizeof(i));
+        }
+        return;
+    }
+
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -198,6 +322,10 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+    if (tok_rows) {
+        return params.ubatch.tree_parent && params.ubatch.token && !params.ubatch.is_mixed() && tok_rows->ne[1] == params.ubatch.n_tokens;
+    }
+
     bool res = true;
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
@@ -761,7 +889,8 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
 
     // the mask is left unallocated when the graph only stores K/V without attending
     // (e.g. DFlash's KV-injection pass)
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if ((self_attn_mask.raw && self_attn_mask.raw->buffer) ||
+        (self_attn_mask.kv_pos && self_attn_mask.kv_pos->buffer)) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
 }
@@ -923,7 +1052,8 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
       //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if ((self_attn_mask.raw && self_attn_mask.raw->buffer) ||
+        (self_attn_mask.kv_pos && self_attn_mask.kv_pos->buffer)) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
     }
 
@@ -933,7 +1063,8 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
       //res &= self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
+    if ((self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) ||
+        (self_attn_mask_swa.kv_pos && self_attn_mask_swa.kv_pos->buffer)) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
     }
 
@@ -969,7 +1100,8 @@ bool llm_graph_input_attn_k_iswa::can_reuse(const llm_graph_params & params) {
         res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
     }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if ((self_attn_mask.raw && self_attn_mask.raw->buffer) ||
+        (self_attn_mask.kv_pos && self_attn_mask.kv_pos->buffer)) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
     }
 
@@ -978,7 +1110,8 @@ bool llm_graph_input_attn_k_iswa::can_reuse(const llm_graph_params & params) {
         res &= self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
     }
 
-    if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
+    if ((self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) ||
+        (self_attn_mask_swa.kv_pos && self_attn_mask_swa.kv_pos->buffer)) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
     }
 
@@ -1635,6 +1768,9 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_hidraft_k.clear();
+    t_hidraft_v.clear();
+    t_hidraft_q   = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1691,6 +1827,20 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_h_nextn != nullptr) {
         ggml_set_output(t_h_nextn);
+    }
+    if (t_hidraft_q != nullptr) {
+        ggml_set_output(t_hidraft_q->view_src ? t_hidraft_q->view_src : t_hidraft_q);
+        ggml_set_output(t_hidraft_q);
+    }
+    for (size_t il = 0; il < t_hidraft_k.size(); ++il) {
+        if (t_hidraft_k[il] != nullptr) {
+            ggml_set_output(t_hidraft_k[il]->view_src ? t_hidraft_k[il]->view_src : t_hidraft_k[il]);
+            ggml_set_output(t_hidraft_k[il]);
+        }
+        if (il < t_hidraft_v.size() && t_hidraft_v[il] != nullptr) {
+            ggml_set_output(t_hidraft_v[il]->view_src ? t_hidraft_v[il]->view_src : t_hidraft_v[il]);
+            ggml_set_output(t_hidraft_v[il]);
+        }
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
@@ -1811,6 +1961,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    hidraft_decode   (params.hidraft),
+    hidraft_capture  (params.hidraft_capture),
+    hidraft_score_layer (params.hidraft_score_layer),
+    hidraft_kv       (params.hidraft_kv),
+    hidraft_mask     (params.hidraft_mask),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -2867,6 +3022,26 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
 
+    // the few rows of a draft tree are uploaded as they are stored: no split on the CPU and a small copy
+    if ((ggml_loopopt() & 512) && ubatch.tree_parent && ubatch.token && !ubatch.is_mixed() &&
+            ggml_is_quantized(tok_embd->type) && tok_embd->buffer && ggml_backend_buffer_is_host(tok_embd->buffer) &&
+            n_embd_inp == n_embd && tok_scale == 1.0f && hparams.f_embedding_scale == 0.0f && !hdmd &&
+            std::none_of(loras->begin(), loras->end(), [&](const auto & lora) { return lora.first->get_weight(tok_embd) != nullptr; })) {
+        inp->tok_embd = tok_embd;
+        inp->tok_rows = ggml_new_tensor_2d(ctx0, tok_embd->type, n_embd, ubatch.n_tokens);
+        inp->tok_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+        ggml_set_input(inp->tok_rows);
+        ggml_set_input(inp->tok_idxs);
+
+        ggml_tensor * cur = ggml_get_rows(ctx0, inp->tok_rows, inp->tok_idxs);
+        cb(cur, "embd", -1);
+
+        res->t_inp_embd = cur;
+        res->add_input(std::move(inp));
+        ggml_build_forward_expand(gf, cur);
+        return cur;
+    }
+
     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
     const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
@@ -3268,7 +3443,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * kv_pos,
+         ggml_tensor * q_pos,
+             int32_t n_swa) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3286,7 +3464,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     ggml_tensor * cur;
 
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
+    const bool compact_mask  = kv_pos != nullptr;
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    if (compact_mask) {
+        GGML_ASSERT(use_flash_attn && !kv_rows && !bias && !bias_idxs && !kq_mask);
+    }
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
@@ -3313,6 +3495,15 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        }
+        if (compact_mask) {
+            ggml_flash_attn_ext_set_attn_pos(cur, kv_pos, q_pos, n_swa);
+            const int32_t n_seqs_unq = (int32_t) ubatch.n_seqs_unq;
+            memcpy(&cur->op_params[6], &n_seqs_unq, sizeof(int32_t));
+        }
+        if (hidraft_score_layer >= 0 && il == hidraft_score_layer) {
+            const int32_t tap_flag = 1;
+            memcpy(&cur->op_params[7], &tap_flag, sizeof(int32_t));
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
@@ -3845,8 +4036,7 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_tensor * q_cur,
         ggml_tensor * k_cur,
         ggml_tensor * v_cur,
-        ggml_tensor * kq_mask,
-        ggml_tensor * kv_rows,
+        const llm_attn_mask & attn_mask,
         ggml_tensor * sinks,
         ggml_tensor * v_mla,
             float     kq_scale,
@@ -3918,8 +4108,8 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, attn_mask.raw, attn_mask.rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), attn_mask.kv_pos, attn_mask.q_pos, mctx_cur->get_n_swa());
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -3955,10 +4145,9 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
 
-    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
-    const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
+    const auto & attn_mask = is_swa ? inp->self_attn_mask_swa : inp->self_attn_mask;
 
-    return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
+    return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, attn_mask, sinks, v_mla, kq_scale, il, kq_b, nullptr);
 }
 
 ggml_tensor * llm_graph_context::build_attn(
@@ -4171,11 +4360,14 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
 
+    // the compact position mask is only fused for Muse Glimmer (see smallops attention)
+    const bool allow_compact = model.arch == LLM_ARCH_MUSE_GLIMMER;
+
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, allow_compact);
     }
 
     {
@@ -4184,7 +4376,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams, allow_compact);
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
@@ -4615,7 +4807,7 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
-    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
+    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask,
             sinks, nullptr, kq_scale, il, bias, bias_idxs);
 }
 

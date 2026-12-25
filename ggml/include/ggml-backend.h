@@ -392,6 +392,17 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
+    // Free the compute buffers of the scheduler (and of the schedulers that
+    // share its pool), retaining the reserved layout so the buffers can be
+    // reallocated without reserving again. Call ggml_backend_sched_realloc_buffers()
+    // before allocating a new graph.
+    GGML_API void ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
+
+    // Reallocate the compute buffers freed by ggml_backend_sched_release_buffers()
+    // from the retained layout, without replanning any graph. Returns false
+    // cleanly on allocation failure.
+    GGML_API bool ggml_backend_sched_realloc_buffers(ggml_backend_sched_t sched);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

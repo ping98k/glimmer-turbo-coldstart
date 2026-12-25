@@ -1584,10 +1584,23 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool vram_swap = false) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
+
+        // vram_swap: stage the weights in a pinned host buffer and keep the
+        // device buffer type only for transient staging on demand
+        ggml_backend_buffer_type_t buft_host = buft;
+        ggml_backend_buffer_type_t buft_dev = nullptr;
+        if (vram_swap) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            if (host_buft != nullptr && !ggml_backend_buft_is_host(buft)) {
+                buft_host = host_buft;
+                buft_dev = buft;
+            }
+        }
 
         auto fin = open_ifstream_binary(fname);
         if (!fin) {
@@ -1634,7 +1647,7 @@ struct mtmd_model_loader {
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
+                model.mem_weights[ggml_backend_buft_get_device(buft_dev != nullptr ? buft_dev : buft_host)] += ggml_nbytes(cur);
             }
             return cur;
         };
@@ -4739,9 +4752,18 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            // no_alloc only measures memory, but the buffer must still be
+            // allocated: warmup reserves (e.g. mtmd_get_memory_usage) then
+            // see the weight tensors as allocated instead of buffer_id -1
+            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft_host));
+            if (!model.buf.get()) {
+                throw std::runtime_error(mtmd_format("%s: failed to allocate weights buffer (%s)\n", __func__, ggml_backend_buft_name(buft_host)));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            // read the weight from file
+            if (vram_swap && buft_dev != nullptr) {
+                model.buft_dev = buft_dev;
+            }
+            // read the weight from file, unless no_alloc only measures memory
             if (!no_alloc) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
@@ -4755,7 +4777,7 @@ struct mtmd_model_loader {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    if (ggml_backend_buft_is_host(buft_host)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
@@ -4773,6 +4795,15 @@ struct mtmd_model_loader {
                     }
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+                if (vram_swap && buft_dev != nullptr) {
+                    model.weight_spans.clear();
+                    for (auto & t : tensors_to_load) {
+                        ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
+                        GGML_ASSERT(cur && "tensor not found in ctx_data");
+                        GGML_ASSERT(cur->data != nullptr && "vram_swap weight tensor has no data");
+                        model.weight_spans.push_back({cur, cur->data, ggml_nbytes(cur)});
+                    }
+                }
             } else {
                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
             }
@@ -4946,7 +4977,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params.no_alloc, params.vram_swap);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
@@ -4985,6 +5016,96 @@ mtmd_model_caps mtmd_model_get_caps(const char * fname) {
 //
 // mtmd_model
 //
+
+bool mtmd_model::weights_to_device() {
+    if (buf_dev.get() != nullptr || buft_dev == nullptr || weight_spans.empty() || buf.get() == nullptr) {
+        return true; // already staged, CPU-only, or nothing was staged (no_alloc)
+    }
+    for (const auto & span : weight_spans) {
+        if (span.t == nullptr || span.t->view_src != nullptr) {
+            return false; // only plain weight tensors can be staged this way
+        }
+    }
+
+    std::vector<ggml_tensor *> tensors;
+    std::vector<void *> saved_data;
+    std::vector<ggml_backend_buffer_t> saved_buffer;
+    tensors.reserve(weight_spans.size());
+    saved_data.reserve(weight_spans.size());
+    saved_buffer.reserve(weight_spans.size());
+    for (const auto & span : weight_spans) {
+        tensors.push_back(span.t);
+        saved_data.push_back(span.t->data);
+        saved_buffer.push_back(span.t->buffer);
+        // ggml_backend_buft_alloc_buffer_n() only allocates tensors without
+        // data, so park the host pointers and restore them on failure
+        span.t->data = nullptr;
+        span.t->buffer = nullptr;
+    }
+
+    auto restore_host = [&]() {
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            tensors[i]->data = saved_data[i];
+            tensors[i]->buffer = saved_buffer[i];
+        }
+    };
+
+    ggml_backend_buffer_t dev_buf = ggml_backend_buft_alloc_buffer_n(buft_dev, tensors.data(), (int) tensors.size());
+    if (dev_buf == nullptr) {
+        restore_host();
+        return false;
+    }
+    buf_dev.reset(dev_buf);
+    ggml_backend_buffer_set_usage(buf_dev.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // batched host-to-device copy: one set_n call when the host buffer is a
+    // single contiguous buffer, one set() per tensor otherwise
+    void * host_base = ggml_backend_buffer_get_base(buf.get());
+    const size_t host_size = host_base != nullptr ? ggml_backend_buffer_get_size(buf.get()) : 0;
+    bool contiguous = host_base != nullptr;
+    for (const auto & span : weight_spans) {
+        const uintptr_t host_addr = reinterpret_cast<uintptr_t>(span.host_data);
+        if (host_addr < reinterpret_cast<uintptr_t>(host_base) ||
+            host_addr + span.nbytes > reinterpret_cast<uintptr_t>(host_base) + host_size) {
+            contiguous = false;
+            break;
+        }
+    }
+    if (contiguous) {
+        std::vector<size_t> offsets(weight_spans.size(), 0);
+        std::vector<size_t> sizes;
+        std::vector<size_t> data_offsets;
+        sizes.reserve(weight_spans.size());
+        data_offsets.reserve(weight_spans.size());
+        for (const auto & span : weight_spans) {
+            sizes.push_back(span.nbytes);
+            data_offsets.push_back(reinterpret_cast<uintptr_t>(span.host_data) - reinterpret_cast<uintptr_t>(host_base));
+        }
+        ggml_backend_tensor_set_n(tensors.data(), host_base, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+    } else {
+        for (const auto & span : weight_spans) {
+            ggml_backend_tensor_set(span.t, span.host_data, 0, span.nbytes);
+        }
+    }
+    // the caller synchronizes the scheduler before computing
+    return true;
+}
+
+void mtmd_model::weights_to_host() {
+    if (buf_dev.get() == nullptr) {
+        return;
+    }
+    buf_dev.reset();
+    if (buf.get() == nullptr) {
+        return;
+    }
+    for (const auto & span : weight_spans) {
+        if (span.t != nullptr) {
+            span.t->buffer = buf.get();
+            span.t->data = span.host_data;
+        }
+    }
+}
 
 int mtmd_model::image_max_tokens() const {
     if (proj_type == PROJECTOR_TYPE_DEEPSEEK4V || proj_type == PROJECTOR_TYPE_DEEPSEEK41V) {

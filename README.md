@@ -1,3 +1,35 @@
+# glimmer-turbo-coldstart
+
+A fork of llama.cpp that serves Muse-Glimmer 1.5 30B on one 24 GB GPU, with a fast cold start.
+
+## Base
+
+- [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) at commit [`e922afc`](https://github.com/ggml-org/llama.cpp/commit/e922afc6eaafefa3aafe1ef5a806643171b46841)
+- [glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) by NevermindNilas: the speed work for Muse-Glimmer
+- [glimmer-turbo-win](https://github.com/ApatheticMioz/glimmer-turbo-win) v0.6.0 by ApatheticMioz: the package with the patches used here
+
+All three are MIT, see [LICENSE](LICENSE) and [licenses/](licenses/).
+
+## What this fork changes
+
+- Cold start: `--load-async` takes requests before the weights are loaded and reads a long prompt layer by layer behind the loader
+- Two disks: `--load-mirror PATH` reads the weights from a second copy at the same time
+- Prompts on disk: `--cache-disk` (from llama.cpp) also saves the prompts when the console window is closed
+- Pictures: with `--mmproj-vram-swap`, text layers lend their VRAM while a picture is read
+- Full KV cache: a request with pictures is paused and goes on later, before this all running requests failed
+- Fix for a crash when a second request with the same start arrives while a long answer is written
+
+Time to the first word after a cold start (RTX 3090 at 273 W, Windows 11, model files not in RAM):
+
+| Prompt | Before | Now, two disks | Now, one disk |
+|---|---|---|---|
+| new, 12K tokens | 25.9 s | 6.3 s | 8.0 s |
+| new, 32K tokens | 36.1 s | 15.2 s | 15.4 s |
+
+Tested only with this model on this one machine. The original README of llama.cpp follows.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

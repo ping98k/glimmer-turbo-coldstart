@@ -478,10 +478,14 @@ struct server_slot {
     bool shares_cells = false;
     // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
     // the checkpoints stay valid, the recompute makes the same tokens
-    llama_tokens preempt_tokens;
+    server_tokens preempt_tokens;
     decltype(server_prompt::checkpoints) preempt_checkpoints;
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
+
+    // the state of a paused request, apart from the shared prompt cache so that other prompts cannot push it out
+    // all of them together came from one KV cache, this limits their size
+    server_prompt_cache preempt_cache = server_prompt_cache(0, 0);
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -1152,7 +1156,10 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     return 0;
 }
 
-// returns 0 on success
+// process_mtmd_chunk(): the KV cache has no room for the chunk
+static constexpr int32_t MTMD_CHUNK_NO_CELLS = 2;
+
+// returns 0 on success, MTMD_CHUNK_NO_CELLS if the KV cache is full: the cells of the chunk that are already filled must be removed before the next try
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
@@ -1185,7 +1192,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                         batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
                     }
 
-                    return common_speculative_process(data->spec, batch) ? 0 : 1;
+                    return common_speculative_process(data->spec, batch) ? 0 : -1;
                 };
 
                 llama_pos new_n_past; // unused for now
@@ -1201,6 +1208,9 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                     cb,
                     &cb_data
                 );
+                if (res == 1) {
+                    return MTMD_CHUNK_NO_CELLS;
+                }
                 if (res != 0) {
                     SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
                     return -1;
@@ -1214,8 +1224,8 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
     // if the batch is already exist, try searching & encode
     res = try_decode();
-    if (res == 0) {
-        return 0;
+    if (res == 0 || res == MTMD_CHUNK_NO_CELLS) {
+        return res;
     }
     if (res < 0) {
         // fatal error
@@ -2095,6 +2105,14 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 n_slot_release++;
+
+                // cancelled while paused: the next request of this chat can use the state
+                auto & paused = get_slot_by_id(id_slot)->preempt_cache.states;
+                if (!paused.empty()) {
+                    prompt_cache->states.splice(prompt_cache->states.end(), paused);
+                    prompt_cache->update();
+                }
+
                 queue_tasks.pop_deferred_tasks(id_slot);
             };
 
@@ -2379,7 +2397,6 @@ private:
             info.can_draft = slot.can_speculate() && slot.can_use_draft_ctx();
             info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
             info.is_alora = lora_all_alora(slot.lora);
-            info.is_text_only = slot.prompt.tokens.n_media() == 0;
             info.audio_wait = slot.audio_wait;
             info.preempt_epoch = slot.preempt_epoch;
             info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
@@ -2510,7 +2527,7 @@ private:
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
     void cache_idle_slots(int32_t id_slot_keep = -1) {
-        if (!params_base.cache_idle_slots) {
+        if (!params_base.cache_idle_slots || !prompt_cache) {
             return;
         }
 
@@ -4913,9 +4930,24 @@ private:
                         return;
                     }
 
+                    if (slot.prompt.n_tokens() == 0) {
+                        restore_preempted(slot);
+                    }
+
+                    // the media chunks are all in the prompt of the task, generated tokens are text
+                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && slot.preempt_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL) {
+                        size_t n_tokens_out = 0;
+                        if (!decode_mtmd_chunk(slot, n_tokens_out)) {
+                            return;
+                        }
+                    }
+
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
                     while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch_prompt) {
                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                        if (cur_tok == LLAMA_TOKEN_NULL) {
+                            break; // end of text chunk
+                        }
                         add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
                         slot.prompt.tokens.push_back(cur_tok);
                     }
@@ -4938,7 +4970,7 @@ private:
                     const auto & input_tokens = slot.task->tokens;
 
                     // used to determine the number of tokens added to the batch for the current slot
-                    const auto n_tokens_prev = batch.size();
+                    auto n_tokens_prev = batch.size();
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
@@ -5337,32 +5369,17 @@ private:
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
-                        metrics_pre_decode();
-
-                        // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
-                        int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
-
-                        if (res != 0) {
-                            SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
-                            send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
-                            slot.release();
-                            return; // the slot is done, skip it entirely
+                        if (!decode_mtmd_chunk(slot, n_tokens_out)) {
+                            return;
                         }
 
                         metrics_queue_prompt(n_tokens_out);
                         slot.stats.n_prompt_processed += n_tokens_out;
                         slot.stats.update_prompt_last();
 
-                        // add the mtmd chunk to cache
-                        {
-                            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
-                            // the chunk is already in the KV cache at this point, so we don't need to keep its data around
-                            slot.prompt.tokens.push_back_placeholder(chunk.get());
-                        }
+                        // pausing another request removes its entries from the batch
+                        n_tokens_prev = batch.size();
                     }
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
@@ -5893,9 +5910,10 @@ private:
 
     // the KV cache is full: pause the request that the scheduler picks so that the others can go on
     // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
+    // id_failed: the slot that cannot get a cell
     // returns false when no request can be paused to make room
-    bool preempt_slot(int32_t off) {
-        GGML_ASSERT(off >= 0 && off < batch.size());
+    bool preempt_slot(int32_t off, int id_failed) {
+        GGML_ASSERT(off >= 0 && off <= batch.size());
 
         // tokens of each slot in the batch that are not decoded yet
         std::vector<int32_t> n_undecoded;
@@ -5903,7 +5921,7 @@ private:
             n_undecoded.push_back((int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) { return t.id_slot == slot.id; }));
         }
 
-        const int id_victim = slot_sched.select_preempt_victim(get_slot_infos(), batch.tokens[off].id_slot, n_undecoded);
+        const int id_victim = slot_sched.select_preempt_victim(get_slot_infos(), id_failed, n_undecoded);
         if (id_victim < 0) {
             return false;
         }
@@ -5943,8 +5961,14 @@ private:
             victim->spec_is_replay = false;
         }
 
+        // keep the state in RAM, a long prompt takes minutes to recompute
+        if (prompt_cache) {
+            victim->preempt_cache.limit_size = prompt_cache->limit_size;
+            victim->prompt_save(victim->preempt_cache);
+        }
+
         if (victim->state != SLOT_STATE_PREEMPTED) {
-            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
+            victim->preempt_tokens = victim->prompt.tokens.clone();
             victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
         }
@@ -5959,6 +5983,83 @@ private:
         victim->preempt_epoch = n_slot_release;
 
         return true;
+    }
+
+    // take the state of a paused request back, the tokens after it are recomputed
+    void restore_preempted(server_slot & slot) {
+        if (slot.preempt_cache.states.empty()) {
+            return;
+        }
+
+        if (!slot.prompt_load(slot.preempt_cache, slot.preempt_tokens, slot.lora)) {
+            slot.prompt_clear();
+
+            // the requests that ended keep their cells, the entry is kept on failure: free them and retry once
+            cache_idle_slots(slot.id);
+            while (try_clear_idle_slots()) {}
+
+            if (!slot.prompt_load(slot.preempt_cache, slot.preempt_tokens, slot.lora)) {
+                slot.prompt_clear();
+            }
+        }
+
+        slot.preempt_cache.states.clear();
+
+        if (slot.prompt.n_tokens() == 0) {
+            SLT_WRN(slot, "%s", "the state of the paused request is lost, recomputing it\n");
+            return;
+        }
+
+        SLT_INF(slot, "restored %d of %d tokens of the paused request\n", slot.prompt.n_tokens(), (int) slot.preempt_tokens.size());
+    }
+
+    // decode the mtmd chunk that comes next in the prompt of the task and add it to the prompt of the slot
+    // if the KV cache is full, make room and try again
+    // returns false if the slot cannot go on in this iteration: it is released on error, or it is paused, or a part of its prompt is lost
+    bool decode_mtmd_chunk(server_slot & slot, size_t & n_tokens_out) {
+        const int32_t idx = slot.prompt.n_tokens();
+
+        while (true) {
+            metrics_pre_decode();
+
+            // encode on the worker thread, so we can still handle metrics tasks
+            int32_t res = 0;
+            queue_tasks.yield_to_queue([&]() {
+                res = process_mtmd_chunk(slot, slot.mbatch, idx, n_tokens_out);
+            });
+
+            if (res == 0) {
+                // the chunk is already in the KV cache at this point, so we don't need to keep its data around
+                slot.prompt.tokens.push_back_placeholder(slot.task->tokens.find_chunk(idx).get());
+                return true;
+            }
+
+            if (res == MTMD_CHUNK_NO_CELLS && params_base.kv_unified_preempt && params_base.kv_unified) {
+                // a chunk can take more than one batch, remove the ones that did fit
+                // the sliding window can miss tokens after that, then go back to a checkpoint
+                const llama_pos p0 = slot.prompt.tokens.pos_next();
+                if (idx > 0 && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) >= p0) {
+                    slot.mem.seq_rm(slot.id, p0, -1);
+                    if (!restore_prompt(slot)) {
+                        slot.prompt_clear();
+                    }
+                } else if (idx == 0) {
+                    slot.prompt_clear();
+                }
+
+                if (try_clear_idle_slots() || preempt_slot(0, slot.id)) {
+                    if (slot.prompt.n_tokens() != idx) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+
+            SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
+            send_error(slot, res == MTMD_CHUNK_NO_CELLS ? "Context size has been exceeded." : "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+            slot.release();
+            return false;
+        }
     }
 
     // returns true = success ; false = retry with smaller batch size
@@ -6100,7 +6201,7 @@ private:
             // TODO: should a request be paused before n_batch is halved down to 1?
             if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
                 // idle slots keep their cells until the next task, free them before pausing a running request
-                if (try_clear_idle_slots() || preempt_slot(off)) {
+                if (try_clear_idle_slots() || preempt_slot(off, batch.tokens[off].id_slot)) {
                     return false; // retry, cells were freed
                 }
             }

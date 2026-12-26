@@ -1276,7 +1276,7 @@ static bool can_preempt(const server_slot_info & slot) {
         return false;
     }
 
-    return slot.is_text_only;
+    return true;
 }
 
 // is the request of this slot running and able to release cells when it ends?
